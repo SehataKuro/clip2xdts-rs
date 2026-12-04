@@ -122,6 +122,9 @@ fn sheet_base(stem: &std::ffi::OsStr, i: usize, total: usize) -> std::ffi::OsStr
     name
 }
 
+/// 1 ファイルの変換の結果: 書き出した先か、失敗の理由
+type Converted = Result<Vec<PathBuf>, String>;
+
 /// ファイル単位で並列に変換する。結果は入力と同じ順で返る。
 /// `done` は 1 ファイル終わるたびに呼ばれる（進捗表示用。呼ばれる順は不定）
 pub fn run_batch(
@@ -130,7 +133,7 @@ pub fn run_batch(
     done: impl Fn() + Sync,
 ) -> Vec<Result<Vec<PathBuf>, String>> {
     let next = AtomicUsize::new(0);
-    let results: Mutex<Vec<Option<Result<Vec<PathBuf>, String>>>> =
+    let results: Mutex<Vec<Option<Converted>>> =
         Mutex::new((0..files.len()).map(|_| None).collect());
     std::thread::scope(|s| {
         for _ in 0..job.jobs.max(1).min(files.len().max(1)) {

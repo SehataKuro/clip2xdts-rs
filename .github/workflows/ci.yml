@@ -1,0 +1,41 @@
+# push と pull request のたびに、テストと clippy を走らせる。
+#
+# 外のアクションは actions/checkout だけ。Rust は GitHub のランナーに
+# 元から入っている rustup を使い、入れ直すものを増やさない（release.yml と同じ）。
+#
+# cargo fmt は確かめない。このリポジトリのコードは rustfmt の形にそろえていない。
+
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  clippy:
+    name: clippy
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - run: rustup update stable && rustup default stable
+      - run: rustup component add clippy
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+
+  test:
+    name: test (${{ matrix.os }})
+    # 配っているのは Windows の exe なので、Windows でも走らせる
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v5
+      - run: rustup update stable && rustup default stable
+      - run: cargo test --workspace
