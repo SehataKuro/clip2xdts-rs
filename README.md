@@ -36,6 +36,7 @@ Windows 向けの exe は GitHub Actions の `Release` でも作れます。手�
     clip2xdts -f both カット/*.clip     # 両方の形式を書き出す
     clip2xdts --all-timelines a.clip   # 全タイムラインを書き出す
     clip2xdts --paper a.clip           # 紙のタイムシート（PNG）も書き出す
+    clip2xdts --labels a.clip          # 中割ラベルから原画・中割参考・中割指示を付ける（p1）
     clip2xdts -j 4 ...                 # 同時に処理するファイル数を指定
 
 ## 出力形式
@@ -52,6 +53,14 @@ PNG（A4・150dpi）も書き出します。セルの列が 5 本までは 1 枚
 A〜J で、複数枚になると `a_1.png`・`a_2.png` … と分かれます。原画欄（ACTION）にはセルの切り替えを
 丸囲みで、p1 の印があれば中割参考を三角囲みで、中割指示（`SYMBOL_TICK_1` / `_2`）を ・ と小さい ○ で
 描きます。文字は OS の日本語フォントで描きます。
+
+`--labels`（GUI では「中割ラベル」）を付けると、クリスタのトラックに付けた ○ ● のラベルから
+xdts の p1 拡張の印を付けます。ラベルの無いセルの切り替えは原画（`OPTION_KEYFRAME`）、ラベルの
+あるセルの切り替えは中割参考（`OPTION_REFERENCEFRAME`）、セルが切り替わらないコマのラベルは
+中割指示（○ は `SYMBOL_TICK_1`、● は `SYMBOL_TICK_2`）になります。`.xdts` は `subversion: "p1"`
+付きになるので、p1 を知らない読み手に渡すときは付けないでください。`--paper` と一緒に使うと、
+紙のタイムシートの原画欄にもこれらが出ます。ライブラリからは `clip::Options { labels: true, .. }`、
+ラベルの載せ方そのものは `clip2xdts_core::labels` にあります。
 
 `.tdts` は `.xdts` と同系統の JSON（1 行目にマジック行）ですが、字下げは 4 スペースで、全体を
 `timeSheets[]` で包み、セルに `fontColorId` が付き、文字色表・作業伝票の枠を持ちます。

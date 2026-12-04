@@ -53,6 +53,8 @@ struct App {
     all_timelines: bool,
     /// 紙のタイムシート（PNG）も書き出す
     paper: bool,
+    /// 中割ラベルから原画・中割参考・中割指示を付ける（p1）
+    labels: bool,
     log: Vec<Line>,
     running: Option<Running>,
 }
@@ -88,6 +90,7 @@ impl App {
         let format: Format = self.format.into();
         let all_timelines = self.all_timelines;
         let paper = self.paper;
+        let labels = self.labels;
         let total = files.len();
         let done = Arc::new(AtomicUsize::new(0));
         let counter = done.clone();
@@ -99,7 +102,7 @@ impl App {
             let job = Job {
                 out_dir: out_dir.as_deref(),
                 format,
-                options: clip::Options { all_timelines },
+                options: clip::Options { all_timelines, labels },
                 jobs: std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4),
                 extra: if paper { Some(&draw) } else { None },
             };
@@ -296,6 +299,13 @@ impl App {
                 ui.checkbox(&mut self.paper, "").on_hover_text(
                     "タイムシートの隣に、紙のタイムシート（A4 の PNG）も書き出します。
                      6 秒を超えると a_1.png / a_2.png … に分かれます",
+                );
+            });
+            widgets::divider(ui);
+            widgets::row(ui, "中割ラベル", |ui| {
+                ui.checkbox(&mut self.labels, "").on_hover_text(
+                    "クリスタのトラックの ○ ● ラベルから、原画・中割参考・中割指示を付けます。
+                     .xdts は p1 拡張（subversion: p1）になります。紙のタイムシートの原画欄にも出ます",
                 );
             });
         });

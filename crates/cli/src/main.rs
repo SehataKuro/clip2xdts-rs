@@ -5,6 +5,7 @@
 //!   clip2xdts -f tdts ...          東映 DTS 形式 (.tdts) で書き出す
 //!   clip2xdts --all-timelines ...  全タイムラインを書き出す
 //!   clip2xdts --paper ...          紙のタイムシート（PNG）も書き出す
+//!   clip2xdts --labels ...         中割ラベルから原画・中割参考・中割指示を付ける（p1）
 
 use clip2xdts_core::{clip, collect_clips, run_batch, sheet::Sheet, Format, Job};
 use std::path::{Path, PathBuf};
@@ -17,6 +18,7 @@ const USAGE: &str = "\
   -f, --format <形式>    xdts / tdts / both（省略時は xdts）
       --all-timelines   全タイムラインを書き出す（省略時は選択中のタイムラインのみ）
       --paper           紙のタイムシート（A4 の PNG、6 秒を超えると _1, _2 …）も書き出す
+      --labels          中割ラベル（○ ●）から原画・中割参考・中割指示を付ける（.xdts は p1 拡張になる）
   -j, --jobs <数>        同時に処理するファイル数（省略時は CPU コア数）
   -h, --help            このヘルプを表示
   -V, --version         バージョンを表示";
@@ -25,7 +27,7 @@ fn main() {
     let mut args = std::env::args().skip(1);
     let mut inputs = Vec::new();
     let mut out_dir: Option<PathBuf> = None;
-    let mut options = clip::Options { all_timelines: false };
+    let mut options = clip::Options::default();
     let mut format = Format::Xdts;
     let mut jobs = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
     let mut paper = false;
@@ -55,6 +57,7 @@ fn main() {
             }
             "--all-timelines" => options.all_timelines = true,
             "--paper" => paper = true,
+            "--labels" => options.labels = true,
             s if s.starts_with('-') && s.len() > 1 => {
                 eprintln!("不明なオプション: {}\n\n{}", s, USAGE);
                 std::process::exit(2);

@@ -7,6 +7,7 @@
 pub mod clip;
 mod cmt;
 mod inflate;
+pub mod labels;
 pub mod sheet;
 mod sqlite;
 

@@ -2,7 +2,7 @@
 
 use crate::sheet::{NULL_CELL, Sheet, TimeTable, Track};
 use crate::sqlite::{Db, Row};
-use crate::{cmt, inflate};
+use crate::{cmt, inflate, labels};
 use std::collections::HashMap;
 
 /// 東映 DTS が保存したシートが持つダミーコマ数。頭に 1 秒、尻に 2 秒ぶん。
@@ -10,8 +10,12 @@ use std::collections::HashMap;
 pub(crate) const HEAD_DUMMY: usize = 24;
 pub(crate) const FOOT_DUMMY: usize = 48;
 
+#[derive(Clone, Copy, Debug, Default)]
 pub struct Options {
     pub all_timelines: bool,
+    /// 中割ラベル（○ ●）から原画・中割参考・中割指示を付ける（xdts の p1 拡張）。
+    /// 付けると .xdts は `subversion: "p1"` になる。[`crate::labels`] を参照
+    pub labels: bool,
 }
 
 /// .clip のチャンクを走査して SQLite 部分の範囲を返す
@@ -146,6 +150,9 @@ pub fn convert(file: &[u8], opt: &Options) -> Result<Vec<Sheet>, String> {
     let track_rows = db.rows("Track")?;
     let tr_by_id: HashMap<i64, &Row> = track_rows.iter().map(|r| (r.int("MainId"), r)).collect();
 
+    let label_rows = if opt.labels { labels::rows(db)? } else { Vec::new() };
+    let label_table = labels::Table::new(&label_rows);
+
     let mut sheets = Vec::new();
     for tl in &targets {
         let fps = tl.get("FrameRate").as_f64().unwrap_or(24.0);
@@ -181,10 +188,14 @@ pub fn convert(file: &[u8], opt: &Options) -> Result<Vec<Sheet>, String> {
                 continue;
             };
             names.push(name.clone());
-            // 変化点は文字列で畳んでから、クレートの Cell に移す（p1 のマークは .clip から出ない）
-            xtracks.push(Track {
+            // 変化点は文字列で畳んでから、クレートの Cell に移す
+            let mut track = Track {
                 frames: frames.into_iter().map(|(f, v)| (f, v.into())).collect(),
-            });
+            };
+            if opt.labels {
+                labels::annotate_track(&mut track, &label_table.marks(row, start), duration);
+            }
+            xtracks.push(track);
         }
         sheets.push(Sheet {
             cut: tl.int("CutIndexForName").to_string(),
