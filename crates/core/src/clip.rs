@@ -101,8 +101,6 @@ fn round_frame(x: f64) -> i64 {
     x.round_ties_even() as i64
 }
 
-/// タイムライン 1 本につき 1 枚のシートを返す。
-/// 選択中だけなら 1 枚、`all_timelines` ならファイル内のタイムラインの数だけ返る
 /// .clip を開く（SQLite と外部チャンクの位置）
 fn open(file: &[u8]) -> Result<Clip<'_>, String> {
     let db = Db::open(find_sqlite(file)?)?;
@@ -174,6 +172,8 @@ fn timeline_tracks<'a>(tl: &Row, track_rows: &'a [Row]) -> HashMap<String, &'a R
     tracks
 }
 
+/// タイムライン 1 本につき 1 枚のシートを返す。既定ではファイル内のタイムラインの
+/// 数だけ（兼用カットの数だけ）、[`Options::current_timeline_only`] なら選択中の 1 枚
 pub fn convert(file: &[u8], opt: &Options) -> Result<Vec<Sheet>, String> {
     let clip = open(file)?;
     let db = &clip.db;
