@@ -69,11 +69,11 @@ fn main() {
         eprintln!("{}", USAGE);
         std::process::exit(2);
     }
-    if let Some(d) = &out_dir {
-        if let Err(e) = std::fs::create_dir_all(d) {
-            eprintln!("出力フォルダを作れません: {}", e);
-            std::process::exit(1);
-        }
+    if let Some(d) = &out_dir
+        && let Err(e) = std::fs::create_dir_all(d)
+    {
+        eprintln!("出力フォルダを作れません: {}", e);
+        std::process::exit(1);
     }
     let mut files = Vec::new();
     for i in &inputs {

@@ -520,11 +520,11 @@ fn track_keys(
 ) -> Result<TrackKeys, String> {
     let mut raw = None;
     for col in ["TrackActionMixer2", "TrackActionMixer"] {
-        if let Some(id) = row.get(col).as_bytes() {
-            if let Some(d) = clip.external(id)? {
-                raw = Some(d);
-                break;
-            }
+        if let Some(id) = row.get(col).as_bytes()
+            && let Some(d) = clip.external(id)?
+        {
+            raw = Some(d);
+            break;
         }
     }
     // セルのデータが無いトラックは空セルだけの列

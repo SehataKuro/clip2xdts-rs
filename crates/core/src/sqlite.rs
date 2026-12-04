@@ -213,8 +213,7 @@ fn be32(b: &[u8]) -> u32 {
 
 fn varint(b: &[u8]) -> (u64, usize) {
     let mut v: u64 = 0;
-    for i in 0..8 {
-        let c = b[i];
+    for (i, &c) in b.iter().enumerate().take(8) {
         v = (v << 7) | (c & 0x7f) as u64;
         if c & 0x80 == 0 {
             return (v, i + 1);
