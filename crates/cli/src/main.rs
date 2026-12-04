@@ -4,6 +4,7 @@
 //!   clip2xdts -o out/ カット/       フォルダ内の .clip をまとめて変換
 //!   clip2xdts -f tdts ...          東映 DTS 形式 (.tdts) で書き出す
 //!   clip2xdts --current-timeline ... 選択中のタイムラインだけを書き出す（既定は全部）
+//!   clip2xdts -f tdts --tdts-one-file ... 兼用カットを 1 つの .tdts にまとめる
 //!   clip2xdts --paper ...          紙のタイムシート（PNG）も書き出す
 //!   clip2xdts --labels ...         中割ラベルから原画・中割参考・中割指示を付ける（p1）
 
@@ -18,6 +19,8 @@ const USAGE: &str = "\
   -f, --format <形式>    xdts / tdts / both（省略時は xdts）
       --current-timeline 選択中のタイムラインだけを書き出す（省略時は全タイムライン。
                         兼用カットはタイムラインごとなので、兼用の数だけファイルが出る）
+      --tdts-one-file   兼用カット（タイムラインが複数）を 1 つの .tdts にまとめる
+                        （東映 DTS が兼用カットを保存する形。.xdts はカットごとのまま）
       --paper           紙のタイムシート（A4 の PNG、6 秒を超えると _1, _2 …）も書き出す
       --labels          中割ラベル（○ ●）から原画・中割参考・中割指示を付ける（.xdts は p1 拡張になる）
   -j, --jobs <数>        同時に処理するファイル数（省略時は CPU コア数）
@@ -32,6 +35,7 @@ fn main() {
     let mut format = Format::Xdts;
     let mut jobs = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
     let mut paper = false;
+    let mut tdts_one_file = false;
     while let Some(a) = args.next() {
         match a.as_str() {
             "-h" | "--help" => {
@@ -59,6 +63,7 @@ fn main() {
             "--current-timeline" => options.current_timeline_only = true,
             // 以前の版のオプション。今は全タイムラインが既定なので何もしない
             "--all-timelines" => {}
+            "--tdts-one-file" => tdts_one_file = true,
             "--paper" => paper = true,
             "--labels" => options.labels = true,
             s if s.starts_with('-') && s.len() > 1 => {
@@ -91,6 +96,7 @@ fn main() {
         options,
         jobs,
         extra: if paper { Some(&draw) } else { None },
+        tdts_one_file,
     };
     let results = run_batch(&files, &job, || {});
 

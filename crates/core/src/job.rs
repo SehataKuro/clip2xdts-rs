@@ -47,6 +47,9 @@ pub struct Job<'a> {
     pub jobs: usize,
     /// タイムシートの横に書き出すもの（無ければ None）
     pub extra: Option<&'a Extra>,
+    /// 兼用カット（タイムラインが複数）を 1 つの .tdts にまとめる。東映 DTS が
+    /// 兼用カットを保存する形。.xdts はカットごとのまま
+    pub tdts_one_file: bool,
 }
 
 /// ファイルなら自身、フォルダならサブフォルダまで辿って .clip を集める
@@ -86,20 +89,42 @@ pub fn convert_one(src: &Path, job: &Job) -> Result<Vec<PathBuf>, String> {
             .map(|p| p.to_path_buf())
             .unwrap_or_else(|| PathBuf::from(".")),
     };
+    write_sheets(&sheets, &stem, &dir, job)
+}
+
+/// シート（タイムライン 1 本につき 1 枚）を `dir` に書き出し、書き出した先を返す。
+/// 1 枚につき 1 ファイルで、[`Job::tdts_one_file`] なら .tdts だけは全部を
+/// 1 ファイルにまとめる
+fn write_sheets(
+    sheets: &[sheet::Sheet],
+    stem: &std::ffi::OsStr,
+    dir: &Path,
+    job: &Job,
+) -> Result<Vec<PathBuf>, String> {
+    let write = |dst: &Path, body: String| {
+        std::fs::write(dst, body).map_err(|e| format!("書き込めません: {}", e))
+    };
+    let one_tdts = job.tdts_one_file && sheets.len() > 1;
     let mut dsts = Vec::new();
     for (i, sheet) in sheets.iter().enumerate() {
         for ext in job.format.exts() {
-            let dst = dir.join(sheet_name(&stem, i, sheets.len(), ext));
             let body = match *ext {
+                "tdts" if one_tdts => continue,
                 "tdts" => sheet::to_tdts(sheet),
                 _ => sheet::to_xdts(sheet),
             };
-            std::fs::write(&dst, body).map_err(|e| format!("書き込めません: {}", e))?;
+            let dst = dir.join(sheet_name(stem, i, sheets.len(), ext));
+            write(&dst, body)?;
             dsts.push(dst);
         }
         if let Some(extra) = job.extra {
-            dsts.extend(extra(sheet, &dir.join(sheet_base(&stem, i, sheets.len())))?);
+            dsts.extend(extra(sheet, &dir.join(sheet_base(stem, i, sheets.len())))?);
         }
+    }
+    if one_tdts && job.format.exts().contains(&"tdts") {
+        let dst = dir.join(sheet_name(stem, 0, 1, "tdts"));
+        write(&dst, sheet::to_tdts_cuts(sheets))?;
+        dsts.push(dst);
     }
     Ok(dsts)
 }
@@ -157,8 +182,70 @@ pub fn run_batch(
 
 #[cfg(test)]
 mod tests {
-    use super::sheet_name;
+    use super::{sheet_name, write_sheets};
+    use crate::sheet::{Sheet, TimeTable};
+    use crate::{Format, Job, clip};
     use std::ffi::OsStr;
+
+    /// 兼用カット 2 つ（カット 12・13）
+    fn two_cuts() -> Vec<Sheet> {
+        ["12", "13"]
+            .iter()
+            .map(|cut| Sheet {
+                cut: cut.to_string(),
+                tables: vec![TimeTable { duration: 24, ..TimeTable::default() }],
+                ..Sheet::default()
+            })
+            .collect()
+    }
+
+    /// 書き出したファイルの名前（並び順）と、書き出しに使ったフォルダ
+    fn written(sheets: &[Sheet], format: Format, tdts_one_file: bool) -> (Vec<String>, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "clip2xdts-test-{}-{:?}-{}",
+            std::process::id(),
+            format,
+            tdts_one_file
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let job = Job {
+            out_dir: Some(&dir),
+            format,
+            options: clip::Options::default(),
+            jobs: 1,
+            extra: None,
+            tdts_one_file,
+        };
+        let dsts = write_sheets(sheets, OsStr::new("a"), &dir, &job).unwrap();
+        let names = dsts
+            .iter()
+            .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        (names, dir)
+    }
+
+    /// 既定では兼用カットごとに 1 ファイル。まとめると .tdts だけ 1 つになり、
+    /// その中にカットごとのカット番号が残る。.xdts はカットごとのまま
+    #[test]
+    fn shared_cuts_are_one_file_each_or_one_tdts() {
+        let (names, dir) = written(&two_cuts(), Format::Both, false);
+        assert_eq!(names, ["a_sheet1.xdts", "a_sheet1.tdts", "a_sheet2.xdts", "a_sheet2.tdts"]);
+        let _ = std::fs::remove_dir_all(dir);
+
+        let (names, dir) = written(&two_cuts(), Format::Both, true);
+        assert_eq!(names, ["a_sheet1.xdts", "a_sheet2.xdts", "a.tdts"]);
+        let text = std::fs::read_to_string(dir.join("a.tdts")).unwrap();
+        let cuts = xdts::cuts_from_str(&text).unwrap();
+        let numbers: Vec<&str> = cuts.iter().map(|c| c.cut.as_str()).collect();
+        assert_eq!(numbers, ["12", "13"]);
+        let _ = std::fs::remove_dir_all(dir);
+
+        // カットが 1 つなら、まとめても今までと同じ a.tdts
+        let (names, dir) = written(&two_cuts()[..1], Format::Tdts, true);
+        assert_eq!(names, ["a.tdts"]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     #[test]
     fn single_sheet_keeps_the_plain_name() {

@@ -52,6 +52,8 @@ struct App {
     format: FormatChoice,
     /// 選択中のタイムラインだけを書き出す（既定は全部。兼用カットの数だけ出る）
     current_timeline_only: bool,
+    /// 兼用カットを 1 つの .tdts にまとめる
+    tdts_one_file: bool,
     /// 紙のタイムシート（PNG）も書き出す
     paper: bool,
     /// 中割ラベルから原画・中割参考・中割指示を付ける（p1）
@@ -91,6 +93,7 @@ impl App {
         let format: Format = self.format.into();
         let current_timeline_only = self.current_timeline_only;
         let paper = self.paper;
+        let tdts_one_file = self.tdts_one_file;
         let labels = self.labels;
         let total = files.len();
         let done = Arc::new(AtomicUsize::new(0));
@@ -106,6 +109,7 @@ impl App {
                 options: clip::Options { current_timeline_only, labels },
                 jobs: std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4),
                 extra: if paper { Some(&draw) } else { None },
+                tdts_one_file,
             };
             let results = run_batch(&files, &job, || {
                 counter.fetch_add(1, Ordering::SeqCst);
@@ -294,6 +298,14 @@ impl App {
                     "チェックしないときは全タイムラインを書き出します。兼用カットは
                      タイムラインごとなので、2 本以上あるときは a_sheet1 / a_sheet2 … に
                      分かれて兼用の数だけ出ます。チェックすると選択中の 1 本だけです",
+                );
+            });
+            widgets::divider(ui);
+            widgets::row(ui, "TDTS を 1 ファイルに", |ui| {
+                ui.checkbox(&mut self.tdts_one_file, "").on_hover_text(
+                    "兼用カット（タイムラインが複数）を 1 つの .tdts にまとめます。
+                     東映 DTS が兼用カットを保存する形で、開くとカットを切り替えられます。
+                     .xdts はカットごとのままです",
                 );
             });
             widgets::divider(ui);
