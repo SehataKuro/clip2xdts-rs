@@ -12,7 +12,10 @@ pub(crate) const FOOT_DUMMY: usize = 48;
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Options {
-    pub all_timelines: bool,
+    /// 選択中のタイムライン 1 本だけを書き出す。既定（`false`）では全タイムラインを
+    /// 書き出す。クリスタでは兼用カットはタイムラインごとに分かれるので、
+    /// 兼用カットの数だけタイムシートが出る
+    pub current_timeline_only: bool,
     /// 中割ラベル（○ ●）から原画・中割参考・中割指示を付ける（xdts の p1 拡張）。
     /// 付けると .xdts は `subversion: "p1"` になる。[`crate::labels`] を参照
     pub labels: bool,
@@ -140,6 +143,16 @@ fn timelines(db: &Db) -> Result<(Vec<Row>, usize), String> {
     Ok((tls, cur))
 }
 
+/// 書き出すタイムラインの番号（並び順）。既定では全部（兼用カットの数だけ）、
+/// [`Options::current_timeline_only`] なら選択中の 1 本だけ
+fn chosen(count: usize, current: usize, opt: &Options) -> std::ops::Range<usize> {
+    if opt.current_timeline_only {
+        current..current + 1
+    } else {
+        0..count
+    }
+}
+
 /// タイムラインのトラックを レイヤーUUID で引けるようにする
 fn timeline_tracks<'a>(tl: &Row, track_rows: &'a [Row]) -> HashMap<String, &'a Row> {
     let tr_by_id: HashMap<i64, &Row> = track_rows.iter().map(|r| (r.int("MainId"), r)).collect();
@@ -165,11 +178,7 @@ pub fn convert(file: &[u8], opt: &Options) -> Result<Vec<Sheet>, String> {
     let clip = open(file)?;
     let db = &clip.db;
     let (tls, cur) = timelines(db)?;
-    let targets: Vec<&Row> = if opt.all_timelines {
-        tls.iter().collect()
-    } else {
-        vec![&tls[cur]]
-    };
+    let targets: Vec<&Row> = chosen(tls.len(), cur, opt).map(|i| &tls[i]).collect();
 
     let folders = anim_folders(db, false)?;
     let track_rows = db.rows("Track")?;
@@ -678,6 +687,20 @@ mod tests {
 
     fn fr(v: &[(usize, &str)]) -> Vec<(usize, String)> {
         v.iter().map(|(f, s)| (*f, s.to_string())).collect()
+    }
+
+    /// 兼用カット（タイムラインが複数）は、既定では全部を書き出す。選択中の
+    /// 1 本だけにするのは、そう頼まれたときだけ
+    #[test]
+    fn every_timeline_is_written_unless_asked_for_the_current_one() {
+        let all = Options::default();
+        assert_eq!(chosen(3, 1, &all).collect::<Vec<_>>(), [0, 1, 2]);
+        assert_eq!(chosen(1, 0, &all).collect::<Vec<_>>(), [0]);
+        let current = Options {
+            current_timeline_only: true,
+            ..Options::default()
+        };
+        assert_eq!(chosen(3, 1, &current).collect::<Vec<_>>(), [1]);
     }
 
     /// タイムライン上でクリップを後ろへ置いたら、キーもその位置から出る。

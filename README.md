@@ -34,7 +34,7 @@ Windows 向けの exe は GitHub Actions の `Release` でも作れます。手�
     clip2xdts -o xdts/ カット/          # フォルダ内（サブフォルダ含む）の .clip を一括変換
     clip2xdts -f tdts カット/*.clip     # 東映 DTS 形式 (.tdts) で書き出す
     clip2xdts -f both カット/*.clip     # 両方の形式を書き出す
-    clip2xdts --all-timelines a.clip   # 全タイムラインを書き出す
+    clip2xdts --current-timeline a.clip  # 選択中のタイムラインだけを書き出す（既定は全部）
     clip2xdts --paper a.clip           # 紙のタイムシート（PNG）も書き出す
     clip2xdts --labels a.clip          # 中割ラベルから原画・中割参考・中割指示を付ける（p1）
     clip2xdts -j 4 ...                 # 同時に処理するファイル数を指定
@@ -72,7 +72,10 @@ xdts の p1 拡張の印を付けます。ラベルの無いセルの切り替�
 ## 出力の仕様（CLIP STUDIO PAINT EX の標準書き出しに合わせています）
 
 - 親フォルダも含めて表示中のアニメーションフォルダだけを、レイヤーパレットの順に並べる
-- 対象は選択中のタイムライン（`--all-timelines` で全タイムライン）
+- 対象は全タイムライン。クリスタでは兼用カットはタイムラインごとに分かれるので、兼用の数だけ
+  タイムシートが出る（どちらの形式も 1 カット 1 ファイル。カット番号・シーン番号は各タイムラインのもの）。
+  選択中の 1 本だけにするには `--current-timeline`（GUI では「選択中のタイムラインだけ」）。
+  以前の版の `--all-timelines` は今の既定なので、付けても何もしない
 - タイムライン 1 本につき 1 ファイル。複数書き出すときは `a_sheet1.xdts` `a_sheet2.xdts` … と連番を付け、
   1 本だけのときは `a.xdts` のまま
 - 最後のセルのあと、クリップの終端に空セル（SYMBOL_NULL_CELL）を置く

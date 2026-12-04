@@ -3,7 +3,7 @@
 //!   clip2xdts *.clip               各 .clip の隣に .xdts を作成
 //!   clip2xdts -o out/ カット/       フォルダ内の .clip をまとめて変換
 //!   clip2xdts -f tdts ...          東映 DTS 形式 (.tdts) で書き出す
-//!   clip2xdts --all-timelines ...  全タイムラインを書き出す
+//!   clip2xdts --current-timeline ... 選択中のタイムラインだけを書き出す（既定は全部）
 //!   clip2xdts --paper ...          紙のタイムシート（PNG）も書き出す
 //!   clip2xdts --labels ...         中割ラベルから原画・中割参考・中割指示を付ける（p1）
 
@@ -16,7 +16,8 @@ const USAGE: &str = "\
 オプション:
   -o, --out <フォルダ>   出力先（省略時は .clip と同じ場所）
   -f, --format <形式>    xdts / tdts / both（省略時は xdts）
-      --all-timelines   全タイムラインを書き出す（省略時は選択中のタイムラインのみ）
+      --current-timeline 選択中のタイムラインだけを書き出す（省略時は全タイムライン。
+                        兼用カットはタイムラインごとなので、兼用の数だけファイルが出る）
       --paper           紙のタイムシート（A4 の PNG、6 秒を超えると _1, _2 …）も書き出す
       --labels          中割ラベル（○ ●）から原画・中割参考・中割指示を付ける（.xdts は p1 拡張になる）
   -j, --jobs <数>        同時に処理するファイル数（省略時は CPU コア数）
@@ -55,7 +56,9 @@ fn main() {
             "-j" | "--jobs" => {
                 jobs = args.next().and_then(|v| v.parse().ok()).unwrap_or(jobs).max(1)
             }
-            "--all-timelines" => options.all_timelines = true,
+            "--current-timeline" => options.current_timeline_only = true,
+            // 以前の版のオプション。今は全タイムラインが既定なので何もしない
+            "--all-timelines" => {}
             "--paper" => paper = true,
             "--labels" => options.labels = true,
             s if s.starts_with('-') && s.len() > 1 => {
