@@ -13,6 +13,12 @@ pub fn to_tdts(sheet: &Sheet) -> String {
     xdts::tdts::to_string(sheet, &Default::default())
 }
 
+/// 兼用カットを 1 つの TDTS にまとめたテキスト。カット（`Sheet`）ごとに
+/// `timeSheets[]` の要素が 1 つで、東映 DTS が兼用カットを保存する形
+pub fn to_tdts_cuts(cuts: &[Sheet]) -> String {
+    xdts::tdts::cuts_to_string(cuts, &Default::default())
+}
+
 /// どちらの形式でも、1 行目のマジック行を見て読む。
 ///
 /// 兼用カットのある TDTS（`timeSheets[]` が 2 つ以上）は、カットごとに 1 枚の
@@ -50,6 +56,19 @@ mod tests {
         assert!(s.starts_with("toeiDigitalTimeSheet Save Data\n"));
         assert!(s.contains("\"version\": 10"));
         assert!(s.contains("\"timeSheets\": ["));
+    }
+
+    /// 兼用カットは 1 つの TDTS に、カットごとのカット番号を保って入る。
+    /// カットが 1 つなら [`to_tdts`] と同じ
+    #[test]
+    fn shared_cuts_go_into_one_tdts() {
+        let mut second = sheet();
+        second.cut = "002".into();
+        let text = to_tdts_cuts(&[sheet(), second]);
+        let cuts = xdts::cuts_from_str(&text).unwrap();
+        let numbers: Vec<&str> = cuts.iter().map(|c| c.cut.as_str()).collect();
+        assert_eq!(numbers, ["001", "002"]);
+        assert_eq!(to_tdts_cuts(&[sheet()]), to_tdts(&sheet()));
     }
 
     #[test]
