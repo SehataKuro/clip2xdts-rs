@@ -4078,9 +4078,9 @@ checksum = "163b33ed8786455e2fa5d72f554057ce3f3182425434f756cd39c99839d88e23"
 
 [[package]]
 name = "xdts"
-version = "0.1.1"
+version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e938b6c9cde93913843b49cf69e8e8a6fa73c55c876f2f987f1317e6de7d4ba6"
+checksum = "cb620801b6065119c810e995f49c97d244938d621d6a86e274d92be755d9fb18"
 
 [[package]]
 name = "xkbcommon-dl"

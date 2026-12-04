@@ -8,12 +8,16 @@ pub fn to_xdts(sheet: &Sheet) -> String {
     xdts::xdts::to_string(sheet, &Default::default())
 }
 
-/// 東映アニメーション デジタルタイムシート（TDTS、version 7）のテキスト
+/// 東映アニメーション デジタルタイムシート（TDTS、version 10）のテキスト
 pub fn to_tdts(sheet: &Sheet) -> String {
     xdts::tdts::to_string(sheet, &Default::default())
 }
 
-/// どちらの形式でも、1 行目のマジック行を見て読む
+/// どちらの形式でも、1 行目のマジック行を見て読む。
+///
+/// 兼用カットのある TDTS（`timeSheets[]` が 2 つ以上）は、カットごとに 1 枚の
+/// シートなので 1 枚としては読まず、エラーを返す。すべてのカットは形式を問わず
+/// `xdts::cuts_from_str` で読める
 pub fn from_str(text: &str) -> Result<Sheet, String> {
     xdts::from_str(text).map_err(|e| e.to_string())
 }
@@ -52,7 +56,10 @@ mod tests {
     fn xdts_magic_line_and_version() {
         let s = to_xdts(&sheet());
         assert!(s.starts_with("exchangeDigitalTimeSheet Save Data\n"));
-        assert!(s.contains("\"version\": 5"));
+        assert!(
+            s.contains("\"version\":5"),
+            "CSP 5.1.5 と同じくコロンの後に空白なし"
+        );
         assert!(!s.contains("timeSheets"), "XDTS は timeSheets で包まない");
     }
 
@@ -179,6 +186,19 @@ mod tests {
             // name は TDTS では sheetN に振り直されるので、比較はセルだけ
             assert_eq!(back.tables[0].tracks, x.tables[0].tracks);
         }
+    }
+
+    /// 兼用カットのある TDTS は 1 枚のシートとしては読まない（xdts 0.3）
+    #[test]
+    fn several_cuts_are_not_one_sheet() {
+        let mut b = sheet();
+        b.cut = "002".into();
+        let text = xdts::tdts::cuts_to_string(&[sheet(), b], &Default::default());
+        let err = from_str(&text).unwrap_err();
+        assert!(err.contains("2 cuts"), "{err}");
+        let cuts = xdts::cuts_from_str(&text).unwrap();
+        assert_eq!(cuts.len(), 2);
+        assert_eq!(cuts[1].cut, "002");
     }
 
     /// 読めないものは読めないと言う
