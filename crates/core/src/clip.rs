@@ -100,7 +100,8 @@ fn round_frame(x: f64) -> i64 {
 
 /// タイムライン 1 本につき 1 枚のシートを返す。
 /// 選択中だけなら 1 枚、`all_timelines` ならファイル内のタイムラインの数だけ返る
-pub fn convert(file: &[u8], opt: &Options) -> Result<Vec<Sheet>, String> {
+/// .clip を開く（SQLite と外部チャンクの位置）
+fn open(file: &[u8]) -> Result<Clip<'_>, String> {
     let db = Db::open(find_sqlite(file)?)?;
     let mut ext = HashMap::new();
     if db.has_table("ExternalChunk") {
@@ -110,20 +111,16 @@ pub fn convert(file: &[u8], opt: &Options) -> Result<Vec<Sheet>, String> {
             }
         }
     }
-    let clip = Clip {
-        data: file,
-        db,
-        ext,
-    };
-    let db = &clip.db;
+    Ok(Clip { data: file, db, ext })
+}
 
+/// タイムラインの連結リストと、いま選んでいるタイムラインの位置
+fn timelines(db: &Db) -> Result<(Vec<Row>, usize), String> {
     if !db.has_table("AnimationCutBank") || !db.has_table("TimeLine") {
         return Err("アニメーションのタイムラインがありません".into());
     }
     let bank = db.rows("AnimationCutBank")?;
     let bank = bank.first().ok_or("タイムラインがありません")?;
-
-    // タイムラインの連結リスト
     let tl_rows = db.rows("TimeLine")?;
     let tl_by_id: HashMap<i64, &Row> = tl_rows.iter().map(|r| (r.int("MainId"), r)).collect();
     let mut tls = Vec::new();
@@ -133,22 +130,49 @@ pub fn convert(file: &[u8], opt: &Options) -> Result<Vec<Sheet>, String> {
         if tls.len() > tl_rows.len() {
             return Err("タイムラインの参照が循環しています".into());
         }
-        tls.push(r);
+        tls.push(r.clone());
         t = r.int("NextTimeLine");
     }
     if tls.is_empty() {
         return Err("タイムラインがありません".into());
     }
     let cur = (bank.int("CurrentIndex").max(0) as usize).min(tls.len() - 1);
+    Ok((tls, cur))
+}
+
+/// タイムラインのトラックを レイヤーUUID で引けるようにする
+fn timeline_tracks<'a>(tl: &Row, track_rows: &'a [Row]) -> HashMap<String, &'a Row> {
+    let tr_by_id: HashMap<i64, &Row> = track_rows.iter().map(|r| (r.int("MainId"), r)).collect();
+    let mut tracks: HashMap<String, &Row> = HashMap::new();
+    let mut tr = tl.int("FirstTrack");
+    let mut guard = 0;
+    while tr != 0 {
+        let Some(row) = tr_by_id.get(&tr) else { break };
+        if let Some(u) = row.get("LayerUuidWithTrack").as_bytes() {
+            let is_text = row.get("LayerUuidWithTrack").as_str().is_some();
+            tracks.insert(uuid_key(u, is_text), row);
+        }
+        tr = row.int("TrackNextIndex");
+        guard += 1;
+        if guard > track_rows.len() {
+            break;
+        }
+    }
+    tracks
+}
+
+pub fn convert(file: &[u8], opt: &Options) -> Result<Vec<Sheet>, String> {
+    let clip = open(file)?;
+    let db = &clip.db;
+    let (tls, cur) = timelines(db)?;
     let targets: Vec<&Row> = if opt.all_timelines {
-        tls.clone()
+        tls.iter().collect()
     } else {
-        vec![tls[cur]]
+        vec![&tls[cur]]
     };
 
-    let folders = visible_anim_folders(db)?;
+    let folders = anim_folders(db, false)?;
     let track_rows = db.rows("Track")?;
-    let tr_by_id: HashMap<i64, &Row> = track_rows.iter().map(|r| (r.int("MainId"), r)).collect();
 
     let label_rows = if opt.labels { labels::rows(db)? } else { Vec::new() };
     let label_table = labels::Table::new(&label_rows);
@@ -159,22 +183,7 @@ pub fn convert(file: &[u8], opt: &Options) -> Result<Vec<Sheet>, String> {
         let start = tl.get("StartFrame").as_f64().unwrap_or(0.0);
         let end = tl.get("EndFrame").as_f64().unwrap_or(0.0);
 
-        // このタイムラインのトラックを レイヤーUUID で引けるようにする
-        let mut tracks: HashMap<String, &Row> = HashMap::new();
-        let mut tr = tl.int("FirstTrack");
-        let mut guard = 0;
-        while tr != 0 {
-            let Some(row) = tr_by_id.get(&tr) else { break };
-            if let Some(u) = row.get("LayerUuidWithTrack").as_bytes() {
-                let is_text = row.get("LayerUuidWithTrack").as_str().is_some();
-                tracks.insert(uuid_key(u, is_text), row);
-            }
-            tr = row.int("TrackNextIndex");
-            guard += 1;
-            if guard > track_rows.len() {
-                break;
-            }
-        }
+        let tracks = timeline_tracks(tl, &track_rows);
 
         let duration = round_frame(end - start).max(0) as usize;
         let mut names = Vec::new();
@@ -217,6 +226,38 @@ pub fn convert(file: &[u8], opt: &Options) -> Result<Vec<Sheet>, String> {
         });
     }
     Ok(sheets)
+}
+
+/// いまのタイムラインの `frame` コマ目（0 起点）に、各アニメーションフォルダが出して
+/// いるセル: アニメーションフォルダのレイヤー UUID（小文字 16 進 32 桁）→ セルの名前
+/// （空セルなら `None`）。表示していないフォルダも含む。フォルダの 1 コマ目の絵
+/// （レイアウトなど）を描くためのもの
+pub fn cels_at(file: &[u8], frame: usize) -> Result<HashMap<String, Option<String>>, String> {
+    let clip = open(file)?;
+    let db = &clip.db;
+    let (timelines, current) = timelines(db)?;
+    let tl = &timelines[current];
+    let fps = tl.get("FrameRate").as_f64().unwrap_or(24.0);
+    let start = tl.get("StartFrame").as_f64().unwrap_or(0.0);
+    let end = tl.get("EndFrame").as_f64().unwrap_or(0.0);
+    let duration = round_frame(end - start).max(0) as usize;
+    let track_rows = db.rows("Track")?;
+    let tracks = timeline_tracks(tl, &track_rows);
+    let mut out = HashMap::new();
+    for (_, uuid) in anim_folders(db, true)? {
+        let cel = match tracks.get(&uuid) {
+            Some(row) => {
+                let (keys, end_frame) = track_keys(&clip, row, fps, start, end)?;
+                export_frames(keys, end_frame, duration)
+                    .and_then(|frames| frames.into_iter().take_while(|(f, _)| *f <= frame).last())
+                    .map(|(_, v)| v)
+                    .filter(|v| !v.is_empty() && v != NULL_CELL)
+            }
+            None => None,
+        };
+        out.insert(uuid, cel);
+    }
+    Ok(out)
 }
 
 /// トラックの変化点を、シートに載る範囲（0 〜 尺-1）に切り詰めて畳む。
@@ -265,8 +306,9 @@ fn export_frames(
     Some(frames)
 }
 
-/// 表示中（親フォルダも表示）のアニメーションフォルダを (名前, UUIDキー) でパレット順に返す
-fn visible_anim_folders(db: &Db) -> Result<Vec<(String, String)>, String> {
+/// アニメーションフォルダを (名前, UUIDキー) でパレット順に返す。`all` でなければ
+/// 表示中（親フォルダも表示）のものだけ
+fn anim_folders(db: &Db, all: bool) -> Result<Vec<(String, String)>, String> {
     let rows = db.rows("Layer")?;
     let by_id: HashMap<i64, &Row> = rows.iter().map(|r| (r.int("MainId"), r)).collect();
     let canvas = db.rows("Canvas")?;
@@ -277,9 +319,11 @@ fn visible_anim_folders(db: &Db) -> Result<Vec<(String, String)>, String> {
     let root = *by_id.get(&root).ok_or("ルートフォルダがありません")?;
     let mut out = Vec::new();
     let mut visited = 0usize;
+    #[allow(clippy::too_many_arguments)]
     fn walk(
         id: i64,
         vis: bool,
+        all: bool,
         by_id: &HashMap<i64, &Row>,
         out: &mut Vec<(String, String)>,
         visited: &mut usize,
@@ -292,7 +336,7 @@ fn visible_anim_folders(db: &Db) -> Result<Vec<(String, String)>, String> {
                 return;
             }
             let Some(r) = by_id.get(&i) else { return };
-            let v = vis && (r.int("LayerVisibility") & 1) != 0;
+            let v = all || (vis && (r.int("LayerVisibility") & 1) != 0);
             if r.int("AnimationFolder") != 0 {
                 if v {
                     let uuid = r.get("LayerUuid");
@@ -306,6 +350,7 @@ fn visible_anim_folders(db: &Db) -> Result<Vec<(String, String)>, String> {
                 walk(
                     r.int("LayerFirstChildIndex"),
                     v,
+                    all,
                     by_id,
                     out,
                     visited,
@@ -318,6 +363,7 @@ fn visible_anim_folders(db: &Db) -> Result<Vec<(String, String)>, String> {
     walk(
         root.int("LayerFirstChildIndex"),
         true,
+        all,
         &by_id,
         &mut out,
         &mut visited,

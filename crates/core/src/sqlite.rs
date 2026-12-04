@@ -42,6 +42,7 @@ impl Value {
     }
 }
 
+#[derive(Clone)]
 pub struct Row {
     cols: std::rc::Rc<HashMap<String, usize>>,
     vals: Vec<Value>,
