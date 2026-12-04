@@ -598,7 +598,7 @@ dependencies = [
 
 [[package]]
 name = "clip2xdts"
-version = "0.1.2"
+version = "0.2.0"
 dependencies = [
  "clip2xdts-core",
  "clip2xdts-paper",
@@ -606,14 +606,14 @@ dependencies = [
 
 [[package]]
 name = "clip2xdts-core"
-version = "0.1.2"
+version = "0.2.0"
 dependencies = [
  "xdts",
 ]
 
 [[package]]
 name = "clip2xdts-gui"
-version = "0.1.2"
+version = "0.2.0"
 dependencies = [
  "clip2xdts-core",
  "clip2xdts-paper",
@@ -624,7 +624,7 @@ dependencies = [
 
 [[package]]
 name = "clip2xdts-paper"
-version = "0.1.2"
+version = "0.2.0"
 dependencies = [
  "ab_glyph",
  "image",
