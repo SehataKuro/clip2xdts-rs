@@ -111,9 +111,8 @@ pub fn hex_color(text: &str) -> Option<[u8; 3]> {
 // The two frame columns.
 const BLOCK_TOP: i32 = 250;
 const BLOCK_W: i32 = 560;
-/// The band that says a cut ended on the block's last row: two rows deep,
-/// against the rule that closes the block, and not quite solid so it reads as
-/// part of the sheet rather than a printing fault.
+/// The band under the end of the cut: two rows deep, and not quite solid so
+/// it reads as part of the sheet rather than a printing fault.
 const END_BAND: i32 = 2 * ROW;
 const END_BAND_ALPHA: f32 = 0.8;
 
@@ -933,14 +932,13 @@ fn draw_block(
     if first < table.duration && table.duration <= first + HALF {
         let y = grid + (table.duration - first) as i32 * ROW;
         page.hline(action_x, right, y - 1, 3, page.pen);
-        // Ends on the block's own last row: there is no row left to shade, so
-        // the line alone would read as the rule that closes every block. A
-        // band just outside the frame says it is the end, and which of the two
-        // blocks the cut ran out in.
-        if table.duration == first + HALF {
-            let pen = page.pen;
-            page.tint(action_x, y, right, y + END_BAND, pen, END_BAND_ALPHA);
-        }
+        // The band under the line, always: a line alone reads as one of the
+        // second rules, and on the block's own last row it would read as the
+        // rule that closes the block. Where the cut ends mid-block the band
+        // sits on the first dead rows; where it ends on the last row it falls
+        // just outside the frame, and still says which block ran out.
+        let pen = page.pen;
+        page.tint(action_x, y, right, y + END_BAND, pen, END_BAND_ALPHA);
     }
 }
 
