@@ -111,6 +111,10 @@ pub fn hex_color(text: &str) -> Option<[u8; 3]> {
 // The two frame columns.
 const BLOCK_TOP: i32 = 250;
 const BLOCK_W: i32 = 560;
+/// The band that says a cut ended on the block's last row, drawn against the
+/// rule that closes the block so the two read as one heavy edge.
+const END_BAND: i32 = 11;
+
 /// The most cel columns a 6-second sheet takes before the 3-second one (A–H).
 const COLUMNS_6: usize = 8;
 
@@ -923,6 +927,13 @@ fn draw_block(
     if first < table.duration && table.duration <= first + HALF {
         let y = grid + (table.duration - first) as i32 * ROW;
         page.hline(action_x, right, y - 1, 3, page.pen);
+        // Ends on the block's own last row: there is no row left to shade, so
+        // the line alone would read as the rule that closes every block. A
+        // band just outside the frame says it is the end, and which of the two
+        // blocks the cut ran out in.
+        if table.duration == first + HALF {
+            page.hline(action_x, right, y, END_BAND, page.pen);
+        }
     }
 }
 
@@ -976,6 +987,42 @@ mod tests {
 {"trackNo":0,"frames":[{"frame":0,"data":[{"id":0,"values":["1"]}]},{"frame":6,"data":[{"id":0,"values":["2"]}]},{"frame":30,"data":[{"id":0,"values":["SYMBOL_NULL_CELL"]}]}]},
 {"trackNo":1,"frames":[{"frame":0,"data":[{"id":0,"values":["1"]}]}]}]}]}]}
 "#;
+
+    /// 72コマ・144コマちょうどで終わる時、終了はブロックの一番下の行に来ます。
+    /// 行が残らず薄く敷けないので、枠のすぐ外の帯が、どちらのブロックで
+    /// 終わったのかを言います。
+    #[test]
+    fn a_cut_ending_on_the_last_row_gets_a_band() {
+        // 帯は枠の下、grid + 72行 + 隙間 のところに来ます。
+        let band = BLOCK_TOP + 3 * HEAD_ROW + HALF as i32 * ROW + END_BAND - 1;
+        let dark = |img: &RgbaImage, x0: u32, x1: u32| {
+            (x0..x1)
+                .filter(|&x| img.get_pixel(x, band as u32).0[1] < 100)
+                .count()
+        };
+        for (duration, left, right) in [(72, true, false), (144, false, true)] {
+            let text = format!(
+                r#"exchangeDigitalTimeSheet Save Data
+{{"version":5,"header":{{"cut":"1","scene":"1"}},"timeTables":[{{"name":"t","duration":{duration},"timeTableHeaders":[{{"fieldId":0,"names":["A"]}}],
+"fields":[{{"fieldId":0,"tracks":[
+{{"trackNo":0,"frames":[{{"frame":0,"data":[{{"id":0,"values":["1"]}}]}}]}}]}}]}}]}}
+"#
+            );
+            let sheet = xdts::from_str(&text).unwrap();
+            let img = match render(&sheet, &Header::default()) {
+                Ok(mut pages) => pages.remove(0),
+                Err(e) if e.to_string().contains("フォント") => return, // no Windows fonts here
+                Err(e) => panic!("{e}"),
+            };
+            let mid = (M + BLOCK_W) as u32;
+            assert_eq!(dark(&img, M as u32, mid) > 0, left, "{duration}コマ: 左");
+            assert_eq!(
+                dark(&img, mid + BLOCK_GAP as u32, img.width() - M as u32) > 0,
+                right,
+                "{duration}コマ: 右"
+            );
+        }
+    }
 
     /// 終了より後に原画が来ることはあります。切らずに描き、紙も足ります。
     #[test]
