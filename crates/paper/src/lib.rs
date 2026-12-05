@@ -1,7 +1,7 @@
 //! The time sheet drawn as the common paper sheet: A4 portrait, 6 seconds a
 //! page in two columns of 72 frames, ACTION・セリフ・CELL・CAMERA columns and
 //! the 話数・TITLE・SCENE・CUT・SECOND・NAME・シート header (3-second sheets,
-//! one column a page of A–J, when a cut has more cel columns than five). The printed
+//! one column a page of A–J, when a cut has more cel columns than eight). The printed
 //! letters A, B, C … stay; the tracks’ names are written on the row below
 //! (on the 原画 side only when the 動画 columns are blank).
 //! The ACTION (原画) and CELL (動画) columns are the same width. 原画: keys
@@ -108,6 +108,8 @@ pub fn hex_color(text: &str) -> Option<[u8; 3]> {
 // The two frame columns.
 const BLOCK_TOP: i32 = 250;
 const BLOCK_W: i32 = 560;
+/// The most cel columns a 6-second sheet takes before the 3-second one (A–H).
+const COLUMNS_6: usize = 8;
 const BLOCK_GAP: i32 = 40;
 const HEAD_ROW: i32 = 18;
 const ROW: i32 = 19;
@@ -317,9 +319,12 @@ fn real_at(track: &Track, frame: usize) -> Option<&str> {
 }
 
 /// Pages, and frames on each: 6-second sheets of A–E, or 3-second sheets of
-/// A–J when there are more cel columns than five.
+/// A–J when there are more cel columns than eight.
+///
+/// 6 枚までの紙が倍になるより、欄が細いほうが読める、というのが現場の答え。
+/// A–H までは 6 秒の紙を広げて使い、それを超えたら 3 秒の紙に移ります。
 pub fn layout(duration: usize, tracks: usize) -> (usize, usize) {
-    if tracks > 5 {
+    if tracks > COLUMNS_6 {
         (duration.div_ceil(HALF).max(1), HALF)
     } else {
         (duration.div_ceil(FRAMES_PER_PAGE).max(1), FRAMES_PER_PAGE)
@@ -469,8 +474,8 @@ pub fn render(sheet: &Sheet, header: &Header) -> Result<Vec<RgbaImage>> {
         .ok_or_else(|| safety("タイムシートが空です。"))?;
     let font = font(header.font.as_deref())?;
     let (count, per_page) = layout(table.duration, table.columns.len());
-    // A 6-second sheet: two blocks of A–E. A 3-second sheet: one block, the
-    // page wide, of A–J.
+    // A 6-second sheet: two blocks of A–E, widened to A–H when the cut needs
+    // it. A 3-second sheet: one block, the page wide, of A–J.
     let (blocks, columns) = if per_page == FRAMES_PER_PAGE {
         (2, 5)
     } else {
@@ -929,10 +934,10 @@ mod tests {
     #[test]
     fn a_sheet_becomes_paper_pages() {
         assert_eq!((pages(1, 2), pages(144, 2), pages(145, 2)), (1, 1, 2));
-        // More cel columns than A–E: 3-second sheets of A–J.
+        // A–H still fit a 6-second sheet; past that, 3-second sheets of A–J.
         assert_eq!(
-            (layout(144 * 10, 5), layout(145, 6)),
-            ((10, 144), (3, 72)),
+            (layout(144 * 10, 5), layout(145, 8), layout(145, 9)),
+            ((10, 144), (2, 144), (3, 72)),
             "by cel columns, not length"
         );
         let header = Header {
