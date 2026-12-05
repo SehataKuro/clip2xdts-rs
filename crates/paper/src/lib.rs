@@ -111,9 +111,11 @@ pub fn hex_color(text: &str) -> Option<[u8; 3]> {
 // The two frame columns.
 const BLOCK_TOP: i32 = 250;
 const BLOCK_W: i32 = 560;
-/// The band that says a cut ended on the block's last row, drawn against the
-/// rule that closes the block so the two read as one heavy edge.
-const END_BAND: i32 = 11;
+/// The band that says a cut ended on the block's last row: two rows deep,
+/// against the rule that closes the block, and not quite solid so it reads as
+/// part of the sheet rather than a printing fault.
+const END_BAND: i32 = 2 * ROW;
+const END_BAND_ALPHA: f32 = 0.8;
 
 /// The most cel columns a 6-second sheet takes before the 3-second one (A–H).
 const COLUMNS_6: usize = 8;
@@ -220,10 +222,14 @@ impl Page<'_> {
     /// read and to write on, and it goes down before the lines and the marks,
     /// so nothing drawn there is hidden by it.
     fn wash(&mut self, x0: i32, y0: i32, x1: i32, y1: i32) {
-        let ink = self.ink;
+        self.tint(x0, y0, x1, y1, self.ink, 0.18);
+    }
+
+    /// A rectangle of `color` laid over what is already there.
+    fn tint(&mut self, x0: i32, y0: i32, x1: i32, y1: i32, color: [u8; 3], alpha: f32) {
         for y in y0.max(0)..y1.min(self.img.height() as i32) {
             for x in x0.max(0)..x1.min(self.img.width() as i32) {
-                self.blend(x, y, ink, 0.18);
+                self.blend(x, y, color, alpha);
             }
         }
     }
@@ -932,7 +938,8 @@ fn draw_block(
         // band just outside the frame says it is the end, and which of the two
         // blocks the cut ran out in.
         if table.duration == first + HALF {
-            page.hline(action_x, right, y, END_BAND, page.pen);
+            let pen = page.pen;
+            page.tint(action_x, y, right, y + END_BAND, pen, END_BAND_ALPHA);
         }
     }
 }
