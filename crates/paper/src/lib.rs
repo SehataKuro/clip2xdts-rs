@@ -2,7 +2,8 @@
 //! page in two columns of 72 frames, ACTION・セリフ・CELL・CAMERA columns and
 //! the 話数・TITLE・SCENE・CUT・SECOND・NAME・シート header (3-second sheets,
 //! one column a page of A–J, when a cut has more cel columns than five). The printed
-//! letters A, B, C … stay; the tracks' names are written on the row below.
+//! letters A, B, C … stay; the tracks’ names are written on the row below
+//! (on the 原画 side only when the 動画 columns are blank).
 //! The ACTION (原画) and CELL (動画) columns are the same width. 原画: keys
 //! ringed, 中割参考 in a triangle, 中割指示 ○ ● (the p1 marks), × , a line while
 //! held and a wave after ×. 動画: the number of each drawing (in-betweens at
@@ -41,9 +42,11 @@ pub struct Header {
     pub scene: String,
     pub cut: String,
     pub fps: u32,
-    /// Only the 原画 (ACTION) columns; the 動画 (CELL) ones are left blank.
+    /// Only the 原画 (ACTION) columns; the 動画 (CELL) ones are left blank,
+    /// their written-in names with them (the printed letters stay).
     pub action_only: bool,
     /// A hold line only for a drawing held this many frames or more (0: always).
+    /// ○ ● are drawings of their own, so they break a hold in both columns.
     pub hold: usize,
     pub colors: Colors,
     /// A font file (TTF / OTF / TTC) to write with, instead of a system one.
@@ -676,7 +679,10 @@ fn draw_block(
                 page.ink,
                 None,
             );
-            if let Some(name) = table.columns.get(i as usize) {
+            // The names are written in by hand on paper: with the 動画 columns
+            // left blank, they belong to the 原画 side only.
+            let blank = style.action_only && x0 == cell_x;
+            if let Some(name) = table.columns.get(i as usize).filter(|_| !blank) {
                 page.text(
                     name,
                     cx,
@@ -786,7 +792,9 @@ fn draw_block(
             let starts = row == 0 || here.is_some_and(|c| !is_tick(&c.value));
 
             // 原画: ringed keys, 中割参考 in a triangle, ○ ●, ×, a line while
-            // held and a wave after ×.
+            // held and a wave after ×. ○ ● are drawings of their own, so they break
+            // the hold here as they do in the 動画 column: a key with in-betweens
+            // under it is not held, however far the next key is.
             let long = |ticks: bool| held_for(track, frame, ticks, table.duration) >= style.hold;
             if let Some(t) = tick {
                 if t.value == style.dot {
@@ -824,7 +832,7 @@ fn draw_block(
                         Some(col as f32 - 4.0),
                     ),
                 }
-            } else if value == NULL_CELL || long(false) {
+            } else if value == NULL_CELL || long(true) {
                 hold(page, ax, y, value);
             }
             if style.action_only {
@@ -945,5 +953,125 @@ mod tests {
         // Something was written on the paper (lines, numbers).
         let inked = images[0].pixels().filter(|p| p[1] < 120).count();
         assert!(inked > 10_000, "{inked}");
+    }
+
+    /// A track of A: a key, in-betweens (○) every other frame, the next key
+    /// `apart` frames on, twice over.
+    fn with_in_betweens(apart: usize, ticks: bool) -> String {
+        let mut frames = Vec::new();
+        for key in 0..2 {
+            let at = key * apart;
+            frames.push(format!(
+                r#"{{"frame":{at},"data":[{{"id":0,"values":["{}"]}}]}}"#,
+                key + 1
+            ));
+            if ticks {
+                for step in (2..apart).step_by(2) {
+                    frames.push(format!(
+                        r#"{{"frame":{},"data":[{{"id":0,"values":["SYMBOL_TICK_1"]}}]}}"#,
+                        at + step
+                    ));
+                }
+            }
+        }
+        format!(
+            concat!(
+                "exchangeDigitalTimeSheet Save Data\n",
+                r#"{{"version":5,"header":{{"cut":"1","scene":"1"}},"timeTables":[{{"name":"t","duration":{},"#,
+                r#""timeTableHeaders":[{{"fieldId":0,"names":["A"]}}],"#,
+                r#""fields":[{{"fieldId":0,"tracks":[{{"trackNo":0,"frames":[{}]}}]}}]}}]}}"#,
+                "\n"
+            ),
+            apart * 2,
+            frames.join(",")
+        )
+    }
+
+    /// What is drawn on the 原画 columns, as a count of inked pixels.
+    /// `None`: no font on this machine, so nothing to compare.
+    fn action_ink(text: &str, hold: usize) -> Option<usize> {
+        let header = Header {
+            cut: "c006".into(),
+            fps: 24,
+            hold,
+            action_only: true,
+            ..Header::default()
+        };
+        let sheet = xdts::from_str(text).unwrap();
+        match render(&sheet, &header) {
+            Ok(images) => Some(
+                images
+                    .iter()
+                    .flat_map(|i| i.pixels())
+                    .filter(|p| p[1] < 120)
+                    .count(),
+            ),
+            Err(e) if e.to_string().contains("フォント") => None,
+            Err(e) => panic!("{e}"),
+        }
+    }
+
+    #[test]
+    fn in_betweens_break_the_hold_in_the_action_columns() {
+        // 9 frames from key to key, a new drawing every other frame.
+        let drawn = with_in_betweens(9, true);
+        // A hold longer than the cut: the same sheet with no hold line at all.
+        let Some(none) = action_ink(&drawn, 9999) else {
+            return;
+        };
+        // Each drawing is held 2 frames, so a hold of 6 draws no line …
+        assert_eq!(
+            action_ink(&drawn, 6),
+            Some(none),
+            "中割の上に棒線は引きません"
+        );
+        // … and a hold of 2 draws them.
+        assert!(action_ink(&drawn, 2) > Some(none), "2コマ以上なら引きます");
+
+        // The same 9 frames with nothing under the key: a hold, lines and all.
+        let held = with_in_betweens(9, false);
+        let none = action_ink(&held, 9999).unwrap();
+        assert!(
+            action_ink(&held, 6) > Some(none),
+            "中割のない9コマの止めには棒線が要ります"
+        );
+    }
+
+    /// The ink the written-in column names take on a sheet: the same sheet
+    /// with and without a name, so everything else falls away.
+    fn name_ink(action_only: bool) -> Option<usize> {
+        let ink = |name: &str| {
+            let text = with_in_betweens(9, false)
+                .replace(r#""names":["A"]"#, &format!(r#""names":["{name}"]"#));
+            let sheet = xdts::from_str(&text).unwrap();
+            let header = Header {
+                cut: "c006".into(),
+                fps: 24,
+                action_only,
+                ..Header::default()
+            };
+            render(&sheet, &header).ok().map(|images| {
+                images
+                    .iter()
+                    .flat_map(|i| i.pixels())
+                    .filter(|p| p[1] < 120)
+                    .count()
+            })
+        };
+        Some(ink("WAWAWA")?.saturating_sub(ink("")?))
+    }
+
+    #[test]
+    fn with_the_cell_columns_blank_the_names_are_written_on_the_action_side_only() {
+        let (Some(both), Some(action)) = (name_ink(false), name_ink(true)) else {
+            return; // no font on this machine
+        };
+        assert!(action > 0, "the 原画 columns keep their names");
+        // Both sides write the name; the 原画 side alone writes it once.
+        let twice = (action * 2) as f64;
+        assert!(
+            (both as f64 - twice).abs() < twice * 0.1,
+            "names on both sides ({both}) ≈ twice the 原画 side alone ({action})"
+        );
     }
 }
