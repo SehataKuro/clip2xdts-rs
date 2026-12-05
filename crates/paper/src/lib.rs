@@ -223,7 +223,7 @@ impl Page<'_> {
         let ink = self.ink;
         for y in y0.max(0)..y1.min(self.img.height() as i32) {
             for x in x0.max(0)..x1.min(self.img.width() as i32) {
-                self.blend(x, y, ink, 0.10);
+                self.blend(x, y, ink, 0.18);
             }
         }
     }
