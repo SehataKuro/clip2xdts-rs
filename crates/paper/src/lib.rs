@@ -184,6 +184,7 @@ struct Page<'a> {
     ink: [u8; 3],
     /// The ink at half strength, for the lines between frames and columns.
     faint: [u8; 3],
+    paper: [u8; 3],
     pen: [u8; 3],
 }
 
@@ -229,6 +230,29 @@ impl Page<'_> {
         for y in y0.max(0)..y1.min(self.img.height() as i32) {
             for x in x0.max(0)..x1.min(self.img.width() as i32) {
                 self.blend(x, y, color, alpha);
+            }
+        }
+    }
+
+    /// A band of `color` that whatever is already there is knocked out of:
+    /// where the paper was clean the band is solid, and the lines, numbers and
+    /// marks under it come back in the colour of the paper, as reversed-out
+    /// printing. Half-dark edges stay half, so the type keeps its shape.
+    fn knockout(&mut self, x0: i32, y0: i32, x1: i32, y1: i32, color: [u8; 3], alpha: f32) {
+        // How dark a pixel is, from the paper (0) to the darkest ink (1).
+        let lum = |c: [u8; 3]| 0.299 * c[0] as f32 + 0.587 * c[1] as f32 + 0.114 * c[2] as f32;
+        let (clean, darkest) = (lum(self.paper), lum(self.pen));
+        let band = [0, 1, 2].map(|i| {
+            (self.paper[i] as f32 * (1.0 - alpha) + color[i] as f32 * alpha).round() as u8
+        });
+        for y in y0.max(0)..y1.min(self.img.height() as i32) {
+            for x in x0.max(0)..x1.min(self.img.width() as i32) {
+                let p = self.img.get_pixel_mut(x as u32, y as u32);
+                let dark = ((clean - lum([p[0], p[1], p[2]])) / (clean - darkest)).clamp(0.0, 1.0);
+                for c in 0..3 {
+                    p[c] =
+                        (band[c] as f32 * (1.0 - dark) + self.paper[c] as f32 * dark).round() as u8;
+                }
             }
         }
     }
@@ -554,6 +578,7 @@ pub fn render(sheet: &Sheet, header: &Header) -> Result<Vec<RgbaImage>> {
             font: &font,
             ink: c.ink,
             faint,
+            paper: c.paper,
             pen: c.pen,
         };
         draw_header(&mut page, header, table.duration, fps, index, count);
@@ -938,7 +963,7 @@ fn draw_block(
         // sits on the first dead rows; where it ends on the last row it falls
         // just outside the frame, and still says which block ran out.
         let pen = page.pen;
-        page.tint(action_x, y, right, y + END_BAND, pen, END_BAND_ALPHA);
+        page.knockout(action_x, y, right, y + END_BAND, pen, END_BAND_ALPHA);
     }
 }
 
