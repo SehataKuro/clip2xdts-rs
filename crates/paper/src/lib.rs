@@ -546,6 +546,201 @@ fn ring(page: &mut Page, cx: i32, cy: i32, radius: f32, filled: bool) {
     }
 }
 
+/// Where a block's A, B, C … columns are: the width of one, and the left edge
+/// of the ACTION (原画) and CELL (動画) groups. Both groups are the same width.
+struct BlockColumns {
+    col: i32,
+    action_x: i32,
+    cell_x: i32,
+}
+
+impl BlockColumns {
+    fn of(x: i32, width: i32, n: i32) -> BlockColumns {
+        let col = (width - FRAME_COL - SECOND_COL - SPEECH_COL - CAMERA_COL) / (2 * n);
+        BlockColumns {
+            col,
+            action_x: x,
+            cell_x: x + n * col + FRAME_COL + SECOND_COL + SPEECH_COL,
+        }
+    }
+}
+
+/// The two groups of cel columns on the sheet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Column {
+    /// 原画 (ACTION).
+    Action,
+    /// 動画 (CELL).
+    Cell,
+}
+
+/// A box on a page, in pixels of the image [`render`] draws.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Rect {
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+}
+
+impl Rect {
+    fn contains(&self, x: i32, y: i32) -> bool {
+        x >= self.x && x < self.x + self.width && y >= self.y && y < self.y + self.height
+    }
+}
+
+/// One cel column at one frame, and the page it is on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Spot {
+    pub page: usize,
+    pub column: Column,
+    pub track: usize,
+    pub frame: usize,
+}
+
+/// Where everything is on the pages [`render`] draws, so that a screen showing
+/// them can tell which frame and column was clicked, or mark the frame being
+/// shown. The same sums the drawing uses, so the two always agree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Geometry {
+    /// Pages.
+    pub count: usize,
+    /// Frames on a page (144 on a 6-second sheet, 72 on a 3-second one).
+    pub per_page: usize,
+    blocks: i32,
+    block_w: i32,
+    /// The A, B, C … columns printed in each group.
+    pub columns: usize,
+}
+
+impl Geometry {
+    /// The pages for a sheet `frames` long (the cut, or as far as anything is
+    /// written) with `tracks` cel columns.
+    pub fn new(frames: usize, tracks: usize) -> Geometry {
+        let (count, per_page) = layout(frames, tracks);
+        // A 6-second sheet: two blocks of A–E, widened to A–H when the cut needs
+        // it. A 3-second sheet: one block, the page wide, of A–J.
+        let (blocks, columns) = if per_page == FRAMES_PER_PAGE {
+            (2, 5)
+        } else {
+            (1, 10)
+        };
+        let width = 2 * M + 2 * BLOCK_W + BLOCK_GAP;
+        Geometry {
+            count,
+            per_page,
+            blocks,
+            block_w: (width - 2 * M - (blocks - 1) * BLOCK_GAP) / blocks,
+            columns: columns.max(tracks),
+        }
+    }
+
+    /// The pages [`render`] draws for `sheet` (its first time table).
+    pub fn of(sheet: &Sheet) -> Option<Geometry> {
+        sheet.tables.first().map(Geometry::of_table)
+    }
+
+    // Pages cover the cut and anything drawn after it: a 原画 past the end is
+    // a real thing, so it gets a page rather than falling off the sheet.
+    fn of_table(table: &TimeTable) -> Geometry {
+        Geometry::new(extent(table), table.columns.len())
+    }
+
+    /// The size of every page, in pixels.
+    pub fn page_size(&self) -> (u32, u32) {
+        ((2 * M + 2 * BLOCK_W + BLOCK_GAP) as u32, H)
+    }
+
+    fn block_of(&self, frame: usize) -> (usize, i32, BlockColumns, i32) {
+        let page = frame / self.per_page;
+        let on_page = frame % self.per_page;
+        let block = (on_page / HALF) as i32;
+        let row = (on_page % HALF) as i32;
+        let x = M + block * (self.block_w + BLOCK_GAP);
+        (
+            page,
+            x,
+            BlockColumns::of(x, self.block_w, self.columns as i32),
+            row,
+        )
+    }
+
+    fn grid(row: i32) -> i32 {
+        BLOCK_TOP + 3 * HEAD_ROW + row * ROW
+    }
+
+    /// The box of one cel column at `frame`, and the page it is on. `None` past
+    /// the columns printed.
+    pub fn cell(&self, column: Column, track: usize, frame: usize) -> Option<(usize, Rect)> {
+        if track >= self.columns {
+            return None;
+        }
+        let (page, _, c, row) = self.block_of(frame);
+        let left = match column {
+            Column::Action => c.action_x,
+            Column::Cell => c.cell_x,
+        };
+        Some((
+            page,
+            Rect {
+                x: left + track as i32 * c.col,
+                y: Self::grid(row),
+                width: c.col,
+                height: ROW,
+            },
+        ))
+    }
+
+    /// The row of `frame` across its whole block (ACTION to CAMERA), and its page.
+    pub fn row(&self, frame: usize) -> (usize, Rect) {
+        let (page, x, _, row) = self.block_of(frame);
+        (
+            page,
+            Rect {
+                x,
+                y: Self::grid(row),
+                width: self.block_w,
+                height: ROW,
+            },
+        )
+    }
+
+    /// The cel column and frame under a point of page `page`, if any.
+    pub fn hit(&self, page: usize, x: i32, y: i32) -> Option<Spot> {
+        if page >= self.count {
+            return None;
+        }
+        let grid = Self::grid(0);
+        if y < grid || y >= Self::grid(HALF as i32) {
+            return None;
+        }
+        let row = ((y - grid) / ROW) as usize;
+        for block in 0..self.blocks {
+            let bx = M + block * (self.block_w + BLOCK_GAP);
+            let c = BlockColumns::of(bx, self.block_w, self.columns as i32);
+            let frame = page * self.per_page + block as usize * HALF + row;
+            for (column, left) in [(Column::Action, c.action_x), (Column::Cell, c.cell_x)] {
+                let group = Rect {
+                    x: left,
+                    y: grid,
+                    width: c.col * self.columns as i32,
+                    height: HALF as i32 * ROW,
+                };
+                if group.contains(x, y) {
+                    let track = ((x - left) / c.col) as usize;
+                    return Some(Spot {
+                        page,
+                        column,
+                        track,
+                        frame,
+                    });
+                }
+            }
+        }
+        None
+    }
+}
+
 /// Every page of the sheet, in order.
 pub fn render(sheet: &Sheet, header: &Header) -> Result<Vec<RgbaImage>> {
     let table = sheet
@@ -553,19 +748,15 @@ pub fn render(sheet: &Sheet, header: &Header) -> Result<Vec<RgbaImage>> {
         .first()
         .ok_or_else(|| safety("タイムシートが空です。"))?;
     let font = font(header.font.as_deref())?;
-    // Pages cover the cut and anything drawn after it: a 原画 past the end is
-    // a real thing, so it gets a page rather than falling off the sheet.
-    let (count, per_page) = layout(extent(table), table.columns.len());
-    // A 6-second sheet: two blocks of A–E, widened to A–H when the cut needs
-    // it. A 3-second sheet: one block, the page wide, of A–J.
-    let (blocks, columns) = if per_page == FRAMES_PER_PAGE {
-        (2, 5)
-    } else {
-        (1, 10)
-    };
-    let width = 2 * M + 2 * BLOCK_W + BLOCK_GAP;
-    let block_w = (width - 2 * M - (blocks - 1) * BLOCK_GAP) / blocks;
-    let columns = columns.max(table.columns.len());
+    let geometry = Geometry::of_table(table);
+    let Geometry {
+        count,
+        per_page,
+        blocks,
+        block_w,
+        columns,
+    } = geometry;
+    let width = geometry.page_size().0 as i32;
     let fps = header.fps.max(1) as usize;
     let douga: Vec<Douga> = table.tracks.iter().map(Douga::of).collect();
     // Of the two 中割 marks, the one used more is drawn ・, the other a small ○.
@@ -697,13 +888,13 @@ fn draw_block(
     fps: usize,
 ) {
     let n = b.columns;
-    // 原画 (ACTION) and 動画 (CELL) columns are the same width.
-    let col = (b.width - FRAME_COL - SECOND_COL - SPEECH_COL - CAMERA_COL) / (2 * n);
-    let action_x = b.x;
+    let BlockColumns {
+        col,
+        action_x,
+        cell_x,
+    } = BlockColumns::of(b.x, b.width, n);
     let frame_x = action_x + n * col;
     let second_x = frame_x + FRAME_COL;
-    let speech_x = second_x + SECOND_COL;
-    let cell_x = speech_x + SPEECH_COL;
     let camera_x = cell_x + n * col;
     let right = b.x + b.width;
     let top = BLOCK_TOP;
@@ -1031,6 +1222,47 @@ pub fn write_pages(sheet: &Sheet, header: &Header, base: &Path) -> Result<Vec<Pa
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// コマ・列から出した箱の真ん中を押すと、同じコマ・列が返ります（6 秒の紙と 3 秒の紙）。
+    #[test]
+    fn geometry_hits_the_cell_it_gives() {
+        for (frames, tracks) in [(160, 2), (300, 12)] {
+            let g = Geometry::new(frames, tracks);
+            for frame in [0, 1, 71, 72, 143, 144, frames - 1] {
+                for track in [0, tracks - 1] {
+                    for column in [Column::Action, Column::Cell] {
+                        let (page, r) = g.cell(column, track, frame).unwrap();
+                        let spot = g.hit(page, r.x + r.width / 2, r.y + r.height / 2).unwrap();
+                        assert_eq!(
+                            spot,
+                            Spot {
+                                page,
+                                column,
+                                track,
+                                frame
+                            },
+                            "{frames} {tracks}"
+                        );
+                        assert_eq!(g.row(frame).0, page);
+                    }
+                }
+            }
+            assert!(g.cell(Column::Cell, g.columns, 0).is_none());
+            assert!(g.hit(0, 0, 0).is_none());
+        }
+    }
+
+    /// 描いた紙と同じ数・同じ大きさ。
+    #[test]
+    fn geometry_matches_the_pages_drawn() {
+        let sheet = xdts::from_str(SHEET).unwrap();
+        let g = Geometry::of(&sheet).unwrap();
+        let Ok(pages) = render(&sheet, &Header::for_sheet(&sheet)) else {
+            return; // フォントの無い環境
+        };
+        assert_eq!(pages.len(), g.count);
+        assert_eq!(pages[0].dimensions(), g.page_size());
+    }
 
     const SHEET: &str = r#"exchangeDigitalTimeSheet Save Data
 {"version":5,"header":{"cut":"1","scene":"1"},"timeTables":[{"name":"t","duration":160,"timeTableHeaders":[{"fieldId":0,"names":["A","BGhi"]}],
