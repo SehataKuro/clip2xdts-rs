@@ -238,20 +238,38 @@ impl Page<'_> {
     /// where the paper was clean the band is solid, and the lines, numbers and
     /// marks under it come back in the colour of the paper, as reversed-out
     /// printing. Half-dark edges stay half, so the type keeps its shape.
-    fn knockout(&mut self, x0: i32, y0: i32, x1: i32, y1: i32, color: [u8; 3], alpha: f32) {
-        // How dark a pixel is, from the paper (0) to the darkest ink (1).
-        let lum = |c: [u8; 3]| 0.299 * c[0] as f32 + 0.587 * c[1] as f32 + 0.114 * c[2] as f32;
-        let (clean, darkest) = (lum(self.paper), lum(self.pen));
-        let band = [0, 1, 2].map(|i| {
-            (self.paper[i] as f32 * (1.0 - alpha) + color[i] as f32 * alpha).round() as u8
-        });
+    fn snapshot(&self, x0: i32, y0: i32, x1: i32, y1: i32) -> Vec<[u8; 3]> {
+        let mut out = Vec::new();
         for y in y0.max(0)..y1.min(self.img.height() as i32) {
             for x in x0.max(0)..x1.min(self.img.width() as i32) {
+                let p = self.img.get_pixel(x as u32, y as u32);
+                out.push([p[0], p[1], p[2]]);
+            }
+        }
+        out
+    }
+
+    /// Whatever has been drawn over the rectangle since `before` was taken
+    /// comes back in the colour of the paper, as reversed-out printing: only
+    /// the hand's own marks, since the printed grid was already there when the
+    /// snapshot was taken. Half-dark edges stay half, so type keeps its shape.
+    fn reverse_out(&mut self, x0: i32, y0: i32, x1: i32, y1: i32, before: &[[u8; 3]]) {
+        let lum = |c: [u8; 3]| 0.299 * c[0] as f32 + 0.587 * c[1] as f32 + 0.114 * c[2] as f32;
+        let mut i = 0;
+        for y in y0.max(0)..y1.min(self.img.height() as i32) {
+            for x in x0.max(0)..x1.min(self.img.width() as i32) {
+                let was = before[i];
+                i += 1;
                 let p = self.img.get_pixel_mut(x as u32, y as u32);
-                let dark = ((clean - lum([p[0], p[1], p[2]])) / (clean - darkest)).clamp(0.0, 1.0);
+                let now = [p[0], p[1], p[2]];
+                let span = lum(was) - lum(self.pen);
+                if span <= 0.0 {
+                    continue;
+                }
+                let drawn = ((lum(was) - lum(now)) / span).clamp(0.0, 1.0);
                 for c in 0..3 {
-                    p[c] =
-                        (band[c] as f32 * (1.0 - dark) + self.paper[c] as f32 * dark).round() as u8;
+                    p[c] = (was[c] as f32 * (1.0 - drawn) + self.paper[c] as f32 * drawn).round()
+                        as u8;
                 }
             }
         }
@@ -845,6 +863,20 @@ fn draw_block(
         }
     }
 
+    // The end of the cut, across the whole block. Drawn on the block the cut
+    // ends *in*, the bottom row included: a cut of exactly 72 or 144 frames
+    // used to fall between two blocks and get no line at all. It goes down
+    // here, over the printed grid and under the marks: the sheet's own rules
+    // and frame numbers are covered by it, and only what the shoot has to
+    // read — cel numbers, ×, hold lines — is reversed out of it afterwards.
+    let band = (first < table.duration && table.duration <= first + HALF).then(|| {
+        let y = grid + (table.duration - first) as i32 * ROW;
+        page.hline(action_x, right, y - 1, 3, page.pen);
+        let pen = page.pen;
+        page.tint(action_x, y, right, y + END_BAND, pen, END_BAND_ALPHA);
+        (y, page.snapshot(action_x, y, right, y + END_BAND))
+    });
+
     for (i, track) in table.tracks.iter().enumerate() {
         let i = i as i32;
         let ax = action_x + i * col + col / 2;
@@ -951,19 +983,8 @@ fn draw_block(
             }
         }
     }
-    // The end of the cut, across the whole block. Drawn on the block the cut
-    // ends *in*, the bottom row included: a cut of exactly 72 or 144 frames
-    // used to fall between two blocks and get no line at all.
-    if first < table.duration && table.duration <= first + HALF {
-        let y = grid + (table.duration - first) as i32 * ROW;
-        page.hline(action_x, right, y - 1, 3, page.pen);
-        // The band under the line, always: a line alone reads as one of the
-        // second rules, and on the block's own last row it would read as the
-        // rule that closes the block. Where the cut ends mid-block the band
-        // sits on the first dead rows; where it ends on the last row it falls
-        // just outside the frame, and still says which block ran out.
-        let pen = page.pen;
-        page.knockout(action_x, y, right, y + END_BAND, pen, END_BAND_ALPHA);
+    if let Some((y, before)) = band {
+        page.reverse_out(action_x, y, right, y + END_BAND, &before);
     }
 }
 
