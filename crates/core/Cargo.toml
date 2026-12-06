@@ -3,6 +3,7 @@ name = "clip2xdts-core"
 description = ".clip からタイムシート (.xdts / .tdts) を組み立てる中核"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 
 [dependencies]
 xdts = "0.3"
