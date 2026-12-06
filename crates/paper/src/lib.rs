@@ -4,6 +4,9 @@
 //! one column a page of A–J, when a cut has more cel columns than eight). The printed
 //! letters A, B, C … stay; the tracks’ names are written on the row below
 //! (on the 原画 side only when the 動画 columns are blank).
+//! 終了より下の行は薄く敷いて、どこまでが生きているかがひと目で分かる
+//! ようにします。終了より後に原画が来ることはあるので、そこは切らずに
+//! 描き、はみ出すぶんの紙も足します。
 //! The ACTION (原画) and CELL (動画) columns are the same width. 原画: keys
 //! ringed, 中割参考 in a triangle, 中割指示 ○ ● (the p1 marks), × , a line while
 //! held and a wave after ×. 動画: the number of each drawing (in-betweens at
@@ -108,8 +111,27 @@ pub fn hex_color(text: &str) -> Option<[u8; 3]> {
 // The two frame columns.
 const BLOCK_TOP: i32 = 250;
 const BLOCK_W: i32 = 560;
+/// The band under the end of the cut: two rows deep, and not quite solid so
+/// it reads as part of the sheet rather than a printing fault.
+const END_BAND: i32 = 2 * ROW;
+const END_BAND_ALPHA: f32 = 0.8;
+
 /// The most cel columns a 6-second sheet takes before the 3-second one (A–H).
 const COLUMNS_6: usize = 8;
+
+/// How far down the sheet has to go: the cut's length, or past it when a track
+/// still has something written there (a 原画 after the end happens, and is
+/// not for this crate to throw away).
+fn extent(table: &TimeTable) -> usize {
+    let last = table
+        .tracks
+        .iter()
+        .flat_map(|t| &t.frames)
+        .map(|(f, _)| *f + 1)
+        .max()
+        .unwrap_or(0);
+    table.duration.max(last)
+}
 const BLOCK_GAP: i32 = 40;
 const HEAD_ROW: i32 = 18;
 const ROW: i32 = 19;
@@ -162,6 +184,7 @@ struct Page<'a> {
     ink: [u8; 3],
     /// The ink at half strength, for the lines between frames and columns.
     faint: [u8; 3],
+    paper: [u8; 3],
     pen: [u8; 3],
 }
 
@@ -193,6 +216,63 @@ impl Page<'_> {
     /// A horizontal line `weight` px thick, its top at `y`.
     fn hline(&mut self, x0: i32, x1: i32, y: i32, weight: i32, color: [u8; 3]) {
         self.fill(x0, y, x1, y + weight, color);
+    }
+
+    /// A light tint over the rows a cut has already ended on. Faint enough to
+    /// read and to write on, and it goes down before the lines and the marks,
+    /// so nothing drawn there is hidden by it.
+    fn wash(&mut self, x0: i32, y0: i32, x1: i32, y1: i32) {
+        self.tint(x0, y0, x1, y1, self.ink, 0.18);
+    }
+
+    /// A rectangle of `color` laid over what is already there.
+    fn tint(&mut self, x0: i32, y0: i32, x1: i32, y1: i32, color: [u8; 3], alpha: f32) {
+        for y in y0.max(0)..y1.min(self.img.height() as i32) {
+            for x in x0.max(0)..x1.min(self.img.width() as i32) {
+                self.blend(x, y, color, alpha);
+            }
+        }
+    }
+
+    /// A band of `color` that whatever is already there is knocked out of:
+    /// where the paper was clean the band is solid, and the lines, numbers and
+    /// marks under it come back in the colour of the paper, as reversed-out
+    /// printing. Half-dark edges stay half, so the type keeps its shape.
+    fn snapshot(&self, x0: i32, y0: i32, x1: i32, y1: i32) -> Vec<[u8; 3]> {
+        let mut out = Vec::new();
+        for y in y0.max(0)..y1.min(self.img.height() as i32) {
+            for x in x0.max(0)..x1.min(self.img.width() as i32) {
+                let p = self.img.get_pixel(x as u32, y as u32);
+                out.push([p[0], p[1], p[2]]);
+            }
+        }
+        out
+    }
+
+    /// Whatever has been drawn over the rectangle since `before` was taken
+    /// comes back in the colour of the paper, as reversed-out printing: only
+    /// the hand's own marks, since the printed grid was already there when the
+    /// snapshot was taken. Half-dark edges stay half, so type keeps its shape.
+    fn reverse_out(&mut self, x0: i32, y0: i32, x1: i32, y1: i32, before: &[[u8; 3]]) {
+        let lum = |c: [u8; 3]| 0.299 * c[0] as f32 + 0.587 * c[1] as f32 + 0.114 * c[2] as f32;
+        let mut i = 0;
+        for y in y0.max(0)..y1.min(self.img.height() as i32) {
+            for x in x0.max(0)..x1.min(self.img.width() as i32) {
+                let was = before[i];
+                i += 1;
+                let p = self.img.get_pixel_mut(x as u32, y as u32);
+                let now = [p[0], p[1], p[2]];
+                let span = lum(was) - lum(self.pen);
+                if span <= 0.0 {
+                    continue;
+                }
+                let drawn = ((lum(was) - lum(now)) / span).clamp(0.0, 1.0);
+                for c in 0..3 {
+                    p[c] = (was[c] as f32 * (1.0 - drawn) + self.paper[c] as f32 * drawn).round()
+                        as u8;
+                }
+            }
+        }
     }
 
     fn vline(&mut self, x: i32, y0: i32, y1: i32, weight: i32, color: [u8; 3]) {
@@ -473,7 +553,9 @@ pub fn render(sheet: &Sheet, header: &Header) -> Result<Vec<RgbaImage>> {
         .first()
         .ok_or_else(|| safety("タイムシートが空です。"))?;
     let font = font(header.font.as_deref())?;
-    let (count, per_page) = layout(table.duration, table.columns.len());
+    // Pages cover the cut and anything drawn after it: a 原画 past the end is
+    // a real thing, so it gets a page rather than falling off the sheet.
+    let (count, per_page) = layout(extent(table), table.columns.len());
     // A 6-second sheet: two blocks of A–E, widened to A–H when the cut needs
     // it. A 3-second sheet: one block, the page wide, of A–J.
     let (blocks, columns) = if per_page == FRAMES_PER_PAGE {
@@ -514,6 +596,7 @@ pub fn render(sheet: &Sheet, header: &Header) -> Result<Vec<RgbaImage>> {
             font: &font,
             ink: c.ink,
             faint,
+            paper: c.paper,
             pen: c.pen,
         };
         draw_header(&mut page, header, table.duration, fps, index, count);
@@ -630,6 +713,13 @@ fn draw_block(
     let names_y = top + 2 * HEAD_ROW;
     let grid = top + 3 * HEAD_ROW;
     let bottom = grid + HALF as i32 * ROW;
+    // 終了より下は死んでいる行。罫線を引く前に薄く敷いておきます。線 1 本
+    // では 1 秒ごとの太い罫線と見分けがつかないので、どこまでが生きている
+    // かはひと目で分かるようにします。
+    let live = table.duration.saturating_sub(first).min(HALF) as i32;
+    if live < HALF as i32 {
+        page.wash(action_x, grid + live * ROW, right, bottom);
+    }
 
     page.hline(action_x, frame_x, letters_y, 1, page.ink);
     page.hline(cell_x, camera_x, letters_y, 1, page.ink);
@@ -773,14 +863,34 @@ fn draw_block(
         }
     }
 
+    // The end of the cut, across the whole block. Drawn on the block the cut
+    // ends *in*, the bottom row included: a cut of exactly 72 or 144 frames
+    // used to fall between two blocks and get no line at all. It goes down
+    // here, over the printed grid and under the marks: the sheet's own rules
+    // and frame numbers are covered by it, and only what the shoot has to
+    // read — cel numbers, ×, hold lines — is reversed out of it afterwards.
+    let band = (first < table.duration && table.duration <= first + HALF).then(|| {
+        let y = grid + (table.duration - first) as i32 * ROW;
+        page.hline(action_x, right, y - 1, 3, page.pen);
+        let pen = page.pen;
+        page.tint(action_x, y, right, y + END_BAND, pen, END_BAND_ALPHA);
+        (y, page.snapshot(action_x, y, right, y + END_BAND))
+    });
+
     for (i, track) in table.tracks.iter().enumerate() {
         let i = i as i32;
         let ax = action_x + i * col + col / 2;
         let cx = cell_x + i * col + col / 2;
         let numbers = douga.get(i as usize).and_then(|d| d.0.as_ref());
+        // 終了より後に原画が来ることはあります。あっていいものなので、
+        // 切らずにそのまま描きます（敷いた薄い色の上に乗ります）。欄が
+        // 空になったところで止めるので、止め線が紙の下まで伸びることは
+        // ありません。
+        let last = track.frames.iter().map(|(f, _)| *f).max().unwrap_or(0);
+        let limit = table.duration.max(last + 1);
         for row in 0..HALF {
             let frame = first + row;
-            if frame >= table.duration {
+            if frame >= limit {
                 break;
             }
             let y = grid + row as i32 * ROW;
@@ -873,10 +983,8 @@ fn draw_block(
             }
         }
     }
-    // The end of the cut, across the whole block.
-    if (first..first + HALF).contains(&table.duration) {
-        let y = grid + (table.duration - first) as i32 * ROW;
-        page.hline(action_x, right, y - 1, 3, page.pen);
+    if let Some((y, before)) = band {
+        page.reverse_out(action_x, y, right, y + END_BAND, &before);
     }
 }
 
@@ -930,6 +1038,60 @@ mod tests {
 {"trackNo":0,"frames":[{"frame":0,"data":[{"id":0,"values":["1"]}]},{"frame":6,"data":[{"id":0,"values":["2"]}]},{"frame":30,"data":[{"id":0,"values":["SYMBOL_NULL_CELL"]}]}]},
 {"trackNo":1,"frames":[{"frame":0,"data":[{"id":0,"values":["1"]}]}]}]}]}]}
 "#;
+
+    /// 72コマ・144コマちょうどで終わる時、終了はブロックの一番下の行に来ます。
+    /// 行が残らず薄く敷けないので、枠のすぐ外の帯が、どちらのブロックで
+    /// 終わったのかを言います。
+    #[test]
+    fn a_cut_ending_on_the_last_row_gets_a_band() {
+        // 帯は枠の下、grid + 72行 + 隙間 のところに来ます。
+        let band = BLOCK_TOP + 3 * HEAD_ROW + HALF as i32 * ROW + END_BAND - 1;
+        let dark = |img: &RgbaImage, x0: u32, x1: u32| {
+            (x0..x1)
+                .filter(|&x| img.get_pixel(x, band as u32).0[1] < 100)
+                .count()
+        };
+        for (duration, left, right) in [(72, true, false), (144, false, true)] {
+            let text = format!(
+                r#"exchangeDigitalTimeSheet Save Data
+{{"version":5,"header":{{"cut":"1","scene":"1"}},"timeTables":[{{"name":"t","duration":{duration},"timeTableHeaders":[{{"fieldId":0,"names":["A"]}}],
+"fields":[{{"fieldId":0,"tracks":[
+{{"trackNo":0,"frames":[{{"frame":0,"data":[{{"id":0,"values":["1"]}}]}}]}}]}}]}}]}}
+"#
+            );
+            let sheet = xdts::from_str(&text).unwrap();
+            let img = match render(&sheet, &Header::default()) {
+                Ok(mut pages) => pages.remove(0),
+                Err(e) if e.to_string().contains("フォント") => return, // no Windows fonts here
+                Err(e) => panic!("{e}"),
+            };
+            let mid = (M + BLOCK_W) as u32;
+            assert_eq!(dark(&img, M as u32, mid) > 0, left, "{duration}コマ: 左");
+            assert_eq!(
+                dark(&img, mid + BLOCK_GAP as u32, img.width() - M as u32) > 0,
+                right,
+                "{duration}コマ: 右"
+            );
+        }
+    }
+
+    /// 終了より後に原画が来ることはあります。切らずに描き、紙も足ります。
+    #[test]
+    fn a_drawing_after_the_end_is_kept() {
+        let text = r#"exchangeDigitalTimeSheet Save Data
+{"version":5,"header":{"cut":"1","scene":"1"},"timeTables":[{"name":"t","duration":120,"timeTableHeaders":[{"fieldId":0,"names":["A"]}],
+"fields":[{"fieldId":0,"tracks":[
+{"trackNo":0,"frames":[{"frame":0,"data":[{"id":0,"values":["1"]}]},{"frame":150,"data":[{"id":0,"values":["2"]}]}]}]}]}]}
+"#;
+        let sheet = xdts::from_str(text).unwrap();
+        let table = &sheet.tables[0];
+        // The cut is 120 frames, but something is written at 150.
+        assert_eq!((table.duration, extent(table)), (120, 151));
+        // So the sheet is two 6-second pages, not one: the 2 would have fallen
+        // off the end of a sheet cut to the cut's own length.
+        assert_eq!(layout(extent(table), table.columns.len()).0, 2);
+        assert_eq!(layout(table.duration, table.columns.len()).0, 1);
+    }
 
     #[test]
     fn a_sheet_becomes_paper_pages() {
