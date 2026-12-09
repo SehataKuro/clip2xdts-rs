@@ -267,6 +267,10 @@ const BLOCK_W: i32 = 560;
 const END_BAND: i32 = 2;
 const END_BAND_ALPHA: f32 = 0.8;
 
+/// Written in the memo of a 3-second sheet, right of the printed MEMO.
+const THREE_SECONDS: &str = "3秒シート";
+const MEMO_X: f32 = 100.0;
+
 /// The most cel columns a 6-second sheet takes before the 3-second one (A–H).
 const COLUMNS_6: usize = 8;
 
@@ -951,6 +955,18 @@ pub fn render(sheet: &Sheet, header: &Header) -> Result<Vec<RgbaImage>> {
         };
         draw_header(&mut page, header, table.duration, fps, index, count);
         page.text("MEMO", M as f32, 130.0, 13.0, Align::Left, page.ink, None);
+        if per_page == HALF {
+            // Say it is a 3-second sheet, so nobody reads it as a 6-second one.
+            page.text(
+                THREE_SECONDS,
+                MEMO_X,
+                130.0,
+                26.0,
+                Align::Left,
+                page.pen,
+                None,
+            );
+        }
         for block in 0..blocks {
             let x = M + block * (block_w + BLOCK_GAP);
             let at = Block {
@@ -1492,6 +1508,46 @@ mod tests {
         // off the end of a sheet cut to the cut's own length.
         assert_eq!(layout(extent(table), table.columns.len()).0, 2);
         assert_eq!(layout(table.duration, table.columns.len()).0, 1);
+    }
+
+    /// A sheet of `tracks` cel columns, each with a 1 on the first frame.
+    fn with_columns(tracks: usize) -> String {
+        let tracks: Vec<String> = (0..tracks)
+            .map(|i| {
+                format!(r#"{{"trackNo":{i},"frames":[{{"frame":0,"data":[{{"id":0,"values":["1"]}}]}}]}}"#)
+            })
+            .collect();
+        let names: Vec<String> = (0..tracks.len()).map(|i| format!(r#""C{i}""#)).collect();
+        format!(
+            "exchangeDigitalTimeSheet Save Data
+{{\"header\":{{\"cut\":\"1\",\"scene\":\"1\"}},             \"timeTables\":[{{\"duration\":48,\"name\":\"t\",             \"fields\":[{{\"fieldId\":0,\"tracks\":[{}]}}],             \"timeTableHeaders\":[{{\"fieldId\":0,\"names\":[{}]}}]}}],\"version\":5}}",
+            tracks.join(","),
+            names.join(",")
+        )
+    }
+
+    /// Pen in the memo, right of the printed MEMO (None: no font here).
+    fn memo_pen(tracks: usize) -> Option<usize> {
+        let sheet = xdts::from_str(&with_columns(tracks)).unwrap();
+        let images = render(&sheet, &Header::default()).ok()?;
+        let paper = Colors::default().paper;
+        Some(
+            images[0]
+                .enumerate_pixels()
+                .filter(|(x, y, p)| {
+                    (90..600).contains(x) && (106..250).contains(y) && p.0[..3] != paper
+                })
+                .count(),
+        )
+    }
+
+    #[test]
+    fn a_3_second_sheet_says_so_in_the_memo() {
+        let (Some(six), Some(three)) = (memo_pen(8), memo_pen(9)) else {
+            return; // no font on this machine
+        };
+        assert_eq!(six, 0, "a 6-second sheet leaves the memo blank");
+        assert!(three > 100, "{three}");
     }
 
     #[test]
