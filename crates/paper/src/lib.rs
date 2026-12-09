@@ -52,6 +52,10 @@ pub struct Header {
     /// ○ ● are drawings of their own, so they break a hold in both columns.
     pub hold: usize,
     pub colors: Colors,
+    /// Where the columns and rows go (a studio's own paper).
+    pub layout: Layout,
+    /// What is printed over the columns and in the header.
+    pub labels: Labels,
     /// A font file (TTF / OTF / TTC) to write with, instead of a system one.
     pub font: Option<PathBuf>,
 }
@@ -77,8 +81,9 @@ pub fn pages(duration: usize, tracks: usize) -> usize {
 }
 
 // A4 at 150 dpi (a 3-second sheet is one column of it wide).
-const H: u32 = 1754;
 const M: i32 = 40;
+/// Under the last row, to the foot of the page (A4 at the default row).
+const FOOT: i32 = 82;
 /// The paper's colours: the paper, the printed ink, and the pen written with.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Colors {
@@ -98,6 +103,151 @@ impl Default for Colors {
     }
 }
 
+/// Which paper a cut goes on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SheetKind {
+    /// 6 seconds a page, or 3 when the cut has more cel columns than
+    /// [`Layout::most_on_six`].
+    #[default]
+    Auto,
+    /// Always 6 seconds a page (two columns of 3 seconds).
+    Six,
+    /// Always 3 seconds a page (one column, the page wide).
+    Three,
+}
+
+/// Where the columns and rows go, so the sheet can be made to match the paper
+/// a studio prints. Sizes are pixels of the page at 150 dpi; the default is
+/// the paper this crate has always drawn. Out-of-range values are brought in
+/// (see [`Layout::clamped`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Layout {
+    pub sheet: SheetKind,
+    /// The A, B, C … columns printed in each group on a 6-second sheet.
+    pub six_columns: usize,
+    /// The most cel columns a 6-second sheet takes before a cut goes on the
+    /// 3-second one ([`SheetKind::Auto`]).
+    pub most_on_six: usize,
+    /// The A, B, C … columns printed in each group on a 3-second sheet.
+    pub three_columns: usize,
+    /// One frame's row.
+    pub row: i32,
+    /// The frame numbers.
+    pub frame_col: i32,
+    /// The seconds beside them.
+    pub second_col: i32,
+    /// セリフ (0: none).
+    pub speech_col: i32,
+    /// CAMERA (0: none).
+    pub camera_col: i32,
+    /// One 3-second column of a 6-second sheet (the page is two of them wide).
+    pub block_width: i32,
+}
+
+impl Default for Layout {
+    fn default() -> Self {
+        Layout {
+            sheet: SheetKind::Auto,
+            six_columns: 5,
+            most_on_six: COLUMNS_6,
+            three_columns: 10,
+            row: 19,
+            frame_col: 34,
+            second_col: 16,
+            speech_col: 40,
+            camera_col: 70,
+            block_width: BLOCK_W,
+        }
+    }
+}
+
+impl Layout {
+    /// The layout with every size in a range the paper can be drawn at.
+    pub fn clamped(self) -> Layout {
+        let block_width = self.block_width.clamp(400, 900);
+        // Leave the A, B, C … columns at least half the block.
+        let fixed = block_width / 2;
+        let frame_col = self.frame_col.clamp(20, 80);
+        let second_col = self.second_col.clamp(0, 40);
+        let speech_col = self.speech_col.clamp(0, 200);
+        let camera_col = self.camera_col.clamp(0, 200);
+        let over = (frame_col + second_col + speech_col + camera_col - fixed).max(0);
+        // Too wide altogether: take it from CAMERA, then セリフ.
+        let camera_cut = over.min(camera_col);
+        let speech_cut = (over - camera_cut).min(speech_col);
+        Layout {
+            sheet: self.sheet,
+            six_columns: self.six_columns.clamp(1, 26),
+            most_on_six: self.most_on_six.clamp(1, 26),
+            three_columns: self.three_columns.clamp(1, 26),
+            row: self.row.clamp(12, 40),
+            frame_col,
+            second_col,
+            speech_col: speech_col - speech_cut,
+            camera_col: camera_col - camera_cut,
+            block_width,
+        }
+    }
+
+    /// Pages, and frames on each, for a sheet of `duration` frames and `tracks`
+    /// cel columns.
+    pub fn pages(&self, duration: usize, tracks: usize) -> (usize, usize) {
+        let three = match self.sheet {
+            SheetKind::Auto => tracks > self.most_on_six,
+            SheetKind::Six => false,
+            SheetKind::Three => true,
+        };
+        if three {
+            (duration.div_ceil(HALF).max(1), HALF)
+        } else {
+            (duration.div_ceil(FRAMES_PER_PAGE).max(1), FRAMES_PER_PAGE)
+        }
+    }
+
+    fn grid(&self, row: i32) -> i32 {
+        BLOCK_TOP + 3 * HEAD_ROW + row * self.row
+    }
+
+    fn page_width(&self) -> i32 {
+        2 * M + 2 * self.block_width + BLOCK_GAP
+    }
+
+    /// The page ends a little under the last row, as A4 does at the default.
+    fn page_height(&self) -> u32 {
+        (self.grid(HALF as i32) + FOOT) as u32
+    }
+
+    /// The fixed columns of a block, ACTION's left edge to CELL's.
+    fn middle(&self) -> i32 {
+        self.frame_col + self.second_col + self.speech_col
+    }
+}
+
+/// What is printed over the columns and in the header boxes. A studio's sheet
+/// may call them otherwise (台詞 for セリフ, 秒数 for SECOND …).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Labels {
+    pub action: String,
+    pub speech: String,
+    pub cell: String,
+    pub camera: String,
+    /// The header boxes, left to right: 話数, TITLE, SCENE, CUT, SECOND, NAME,
+    /// シート (the last one is split for 「N 枚 ／ n 枚目」).
+    pub header: [String; 7],
+}
+
+impl Default for Labels {
+    fn default() -> Self {
+        Labels {
+            action: "ACTION".into(),
+            speech: "セリフ".into(),
+            cell: "CELL".into(),
+            camera: "CAMERA".into(),
+            header: ["話数", "TITLE", "SCENE", "CUT", "SECOND", "NAME", "シート"].map(String::from),
+        }
+    }
+}
+
 /// `#rrggbb`, if it is one.
 pub fn hex_color(text: &str) -> Option<[u8; 3]> {
     let hex = text.strip_prefix('#')?;
@@ -113,7 +263,8 @@ const BLOCK_TOP: i32 = 250;
 const BLOCK_W: i32 = 560;
 /// The band under the end of the cut: two rows deep, and not quite solid so
 /// it reads as part of the sheet rather than a printing fault.
-const END_BAND: i32 = 2 * ROW;
+/// Rows deep.
+const END_BAND: i32 = 2;
 const END_BAND_ALPHA: f32 = 0.8;
 
 /// The most cel columns a 6-second sheet takes before the 3-second one (A–H).
@@ -134,11 +285,6 @@ fn extent(table: &TimeTable) -> usize {
 }
 const BLOCK_GAP: i32 = 40;
 const HEAD_ROW: i32 = 18;
-const ROW: i32 = 19;
-const FRAME_COL: i32 = 34;
-const SECOND_COL: i32 = 16;
-const SPEECH_COL: i32 = 40;
-const CAMERA_COL: i32 = 70;
 
 fn font(given: Option<&Path>) -> Result<FontVec> {
     let mut candidates: Vec<PathBuf> = given.map(Path::to_path_buf).into_iter().collect();
@@ -404,11 +550,7 @@ fn real_at(track: &Track, frame: usize) -> Option<&str> {
 /// 6 枚までの紙が倍になるより、欄が細いほうが読める、というのが現場の答え。
 /// A–H までは 6 秒の紙を広げて使い、それを超えたら 3 秒の紙に移ります。
 pub fn layout(duration: usize, tracks: usize) -> (usize, usize) {
-    if tracks > COLUMNS_6 {
-        (duration.div_ceil(HALF).max(1), HALF)
-    } else {
-        (duration.div_ceil(FRAMES_PER_PAGE).max(1), FRAMES_PER_PAGE)
-    }
+    Layout::default().pages(duration, tracks)
 }
 
 fn draw_header(
@@ -423,18 +565,19 @@ fn draw_header(
     let right = page.img.width() as i32 - M;
     // Widths for a 6-second sheet, scaled to the page.
     let scale = (right - M) as f32 / 1160.0;
+    let names = &header.labels.header;
     let columns: [(&str, f32, String); 7] = [
-        ("話数", 90.0, header.episode.clone()),
-        ("TITLE", 330.0, header.title.clone()),
-        ("SCENE", 90.0, header.scene.clone()),
-        ("CUT", 110.0, header.cut.clone()),
+        (&names[0], 90.0, header.episode.clone()),
+        (&names[1], 330.0, header.title.clone()),
+        (&names[2], 90.0, header.scene.clone()),
+        (&names[3], 110.0, header.cut.clone()),
         (
-            "SECOND",
+            &names[4],
             190.0,
             format!("{}  +  {}", duration / fps, duration % fps),
         ),
-        ("NAME", 170.0, String::new()),
-        ("シート", 180.0, String::new()),
+        (&names[5], 170.0, String::new()),
+        (&names[6], 180.0, String::new()),
     ];
     page.rect(M, top, right, top + label + value, 2, page.ink);
     page.hline(M, right, top + label, 1, page.ink);
@@ -469,7 +612,7 @@ fn draw_header(
                 Some(width as f32 - 12.0),
             );
         }
-        if *name == "シート" {
+        if i == columns.len() - 1 {
             // 「N 枚 ／ n 枚目」 split by a diagonal.
             let (x0, y0, y1) = (x, top + label, top + label + value);
             for t in 0..width {
@@ -555,12 +698,12 @@ struct BlockColumns {
 }
 
 impl BlockColumns {
-    fn of(x: i32, width: i32, n: i32) -> BlockColumns {
-        let col = (width - FRAME_COL - SECOND_COL - SPEECH_COL - CAMERA_COL) / (2 * n);
+    fn of(x: i32, width: i32, n: i32, layout: &Layout) -> BlockColumns {
+        let col = ((width - layout.middle() - layout.camera_col) / (2 * n)).max(4);
         BlockColumns {
             col,
             action_x: x,
-            cell_x: x + n * col + FRAME_COL + SECOND_COL + SPEECH_COL,
+            cell_x: x + n * col + layout.middle(),
         }
     }
 }
@@ -611,44 +754,57 @@ pub struct Geometry {
     block_w: i32,
     /// The A, B, C … columns printed in each group.
     pub columns: usize,
+    layout: Layout,
 }
 
 impl Geometry {
     /// The pages for a sheet `frames` long (the cut, or as far as anything is
     /// written) with `tracks` cel columns.
     pub fn new(frames: usize, tracks: usize) -> Geometry {
-        let (count, per_page) = layout(frames, tracks);
+        Geometry::with_layout(frames, tracks, Layout::default())
+    }
+
+    /// The pages for a sheet laid out as `layout` says.
+    pub fn with_layout(frames: usize, tracks: usize, layout: Layout) -> Geometry {
+        let layout = layout.clamped();
+        let (count, per_page) = layout.pages(frames, tracks);
         // A 6-second sheet: two blocks of A–E, widened to A–H when the cut needs
         // it. A 3-second sheet: one block, the page wide, of A–J.
         let (blocks, columns) = if per_page == FRAMES_PER_PAGE {
-            (2, 5)
+            (2, layout.six_columns)
         } else {
-            (1, 10)
+            (1, layout.three_columns)
         };
-        let width = 2 * M + 2 * BLOCK_W + BLOCK_GAP;
+        let width = layout.page_width();
         Geometry {
             count,
             per_page,
             blocks,
             block_w: (width - 2 * M - (blocks - 1) * BLOCK_GAP) / blocks,
             columns: columns.max(tracks),
+            layout,
         }
     }
 
     /// The pages [`render`] draws for `sheet` (its first time table).
     pub fn of(sheet: &Sheet) -> Option<Geometry> {
-        sheet.tables.first().map(Geometry::of_table)
+        Geometry::of_with(sheet, Layout::default())
+    }
+
+    /// The pages [`render`] draws for `sheet` with [`Header::layout`] `layout`.
+    pub fn of_with(sheet: &Sheet, layout: Layout) -> Option<Geometry> {
+        sheet.tables.first().map(|t| Geometry::of_table(t, layout))
     }
 
     // Pages cover the cut and anything drawn after it: a 原画 past the end is
     // a real thing, so it gets a page rather than falling off the sheet.
-    fn of_table(table: &TimeTable) -> Geometry {
-        Geometry::new(extent(table), table.columns.len())
+    fn of_table(table: &TimeTable, layout: Layout) -> Geometry {
+        Geometry::with_layout(extent(table), table.columns.len(), layout)
     }
 
     /// The size of every page, in pixels.
     pub fn page_size(&self) -> (u32, u32) {
-        ((2 * M + 2 * BLOCK_W + BLOCK_GAP) as u32, H)
+        (self.layout.page_width() as u32, self.layout.page_height())
     }
 
     fn block_of(&self, frame: usize) -> (usize, i32, BlockColumns, i32) {
@@ -660,13 +816,13 @@ impl Geometry {
         (
             page,
             x,
-            BlockColumns::of(x, self.block_w, self.columns as i32),
+            BlockColumns::of(x, self.block_w, self.columns as i32, &self.layout),
             row,
         )
     }
 
-    fn grid(row: i32) -> i32 {
-        BLOCK_TOP + 3 * HEAD_ROW + row * ROW
+    fn grid(&self, row: i32) -> i32 {
+        self.layout.grid(row)
     }
 
     /// The box of one cel column at `frame`, and the page it is on. `None` past
@@ -684,9 +840,9 @@ impl Geometry {
             page,
             Rect {
                 x: left + track as i32 * c.col,
-                y: Self::grid(row),
+                y: self.grid(row),
                 width: c.col,
-                height: ROW,
+                height: self.layout.row,
             },
         ))
     }
@@ -698,9 +854,9 @@ impl Geometry {
             page,
             Rect {
                 x,
-                y: Self::grid(row),
+                y: self.grid(row),
                 width: self.block_w,
-                height: ROW,
+                height: self.layout.row,
             },
         )
     }
@@ -710,21 +866,21 @@ impl Geometry {
         if page >= self.count {
             return None;
         }
-        let grid = Self::grid(0);
-        if y < grid || y >= Self::grid(HALF as i32) {
+        let grid = self.grid(0);
+        if y < grid || y >= self.grid(HALF as i32) {
             return None;
         }
-        let row = ((y - grid) / ROW) as usize;
+        let row = ((y - grid) / self.layout.row) as usize;
         for block in 0..self.blocks {
             let bx = M + block * (self.block_w + BLOCK_GAP);
-            let c = BlockColumns::of(bx, self.block_w, self.columns as i32);
+            let c = BlockColumns::of(bx, self.block_w, self.columns as i32, &self.layout);
             let frame = page * self.per_page + block as usize * HALF + row;
             for (column, left) in [(Column::Action, c.action_x), (Column::Cell, c.cell_x)] {
                 let group = Rect {
                     x: left,
                     y: grid,
                     width: c.col * self.columns as i32,
-                    height: HALF as i32 * ROW,
+                    height: HALF as i32 * self.layout.row,
                 };
                 if group.contains(x, y) {
                     let track = ((x - left) / c.col) as usize;
@@ -748,15 +904,16 @@ pub fn render(sheet: &Sheet, header: &Header) -> Result<Vec<RgbaImage>> {
         .first()
         .ok_or_else(|| safety("タイムシートが空です。"))?;
     let font = font(header.font.as_deref())?;
-    let geometry = Geometry::of_table(table);
+    let geometry = Geometry::of_table(table, header.layout);
     let Geometry {
         count,
         per_page,
         blocks,
         block_w,
         columns,
+        layout,
     } = geometry;
-    let width = geometry.page_size().0 as i32;
+    let (width, height) = geometry.page_size();
     let fps = header.fps.max(1) as usize;
     let douga: Vec<Douga> = table.tracks.iter().map(Douga::of).collect();
     // Of the two 中割 marks, the one used more is drawn ・, the other a small ○.
@@ -776,6 +933,8 @@ pub fn render(sheet: &Sheet, header: &Header) -> Result<Vec<RgbaImage>> {
         },
         action_only: header.action_only,
         hold: header.hold,
+        layout,
+        labels: &header.labels,
     };
     let mut out = Vec::with_capacity(count);
     for index in 0..count {
@@ -783,7 +942,7 @@ pub fn render(sheet: &Sheet, header: &Header) -> Result<Vec<RgbaImage>> {
         let faint = [0, 1, 2].map(|i| ((c.ink[i] as u16 + c.paper[i] as u16) / 2) as u8);
         let paper = Rgba([c.paper[0], c.paper[1], c.paper[2], 255]);
         let mut page = Page {
-            img: RgbaImage::from_pixel(width as u32, H, paper),
+            img: RgbaImage::from_pixel(width, height, paper),
             font: &font,
             ink: c.ink,
             faint,
@@ -808,11 +967,13 @@ pub fn render(sheet: &Sheet, header: &Header) -> Result<Vec<RgbaImage>> {
 }
 
 /// How the marks are drawn on every page.
-struct Style {
+struct Style<'a> {
     /// The 中割 mark drawn ・ (the other is a small ○).
     dot: &'static str,
     action_only: bool,
     hold: usize,
+    layout: Layout,
+    labels: &'a Labels,
 }
 
 /// How long the drawing shown at `frame` is held: from the change it starts at
@@ -888,13 +1049,15 @@ fn draw_block(
     fps: usize,
 ) {
     let n = b.columns;
+    let layout = &style.layout;
+    let row_h = layout.row;
     let BlockColumns {
         col,
         action_x,
         cell_x,
-    } = BlockColumns::of(b.x, b.width, n);
+    } = BlockColumns::of(b.x, b.width, n, layout);
     let frame_x = action_x + n * col;
-    let second_x = frame_x + FRAME_COL;
+    let second_x = frame_x + layout.frame_col;
     let camera_x = cell_x + n * col;
     let right = b.x + b.width;
     let top = BLOCK_TOP;
@@ -903,55 +1066,51 @@ fn draw_block(
     let letters_y = top + HEAD_ROW;
     let names_y = top + 2 * HEAD_ROW;
     let grid = top + 3 * HEAD_ROW;
-    let bottom = grid + HALF as i32 * ROW;
+    let bottom = grid + HALF as i32 * row_h;
     // 終了より下は死んでいる行。罫線を引く前に薄く敷いておきます。線 1 本
     // では 1 秒ごとの太い罫線と見分けがつかないので、どこまでが生きている
     // かはひと目で分かるようにします。
     let live = table.duration.saturating_sub(first).min(HALF) as i32;
     if live < HALF as i32 {
-        page.wash(action_x, grid + live * ROW, right, bottom);
+        page.wash(action_x, grid + live * row_h, right, bottom);
     }
 
     page.hline(action_x, frame_x, letters_y, 1, page.ink);
     page.hline(cell_x, camera_x, letters_y, 1, page.ink);
     page.hline(action_x, frame_x, names_y, 1, page.faint);
     page.hline(cell_x, camera_x, names_y, 1, page.faint);
-    page.text(
-        "ACTION",
-        (action_x + frame_x) as f32 / 2.0,
-        (top + HEAD_ROW / 2) as f32,
-        10.0,
-        Align::Center,
-        page.ink,
-        None,
-    );
-    page.text(
-        "セリフ",
-        (second_x + cell_x) as f32 / 2.0,
-        (top + HEAD_ROW * 3 / 2) as f32,
-        11.0,
-        Align::Center,
-        page.ink,
-        None,
-    );
-    page.text(
-        "CELL",
-        (cell_x + camera_x) as f32 / 2.0,
-        (top + HEAD_ROW / 2) as f32,
-        10.0,
-        Align::Center,
-        page.ink,
-        None,
-    );
-    page.text(
-        "CAMERA",
-        (camera_x + right) as f32 / 2.0,
-        (top + HEAD_ROW * 3 / 2) as f32,
-        10.0,
-        Align::Center,
-        page.ink,
-        None,
-    );
+    // Each name over its column, shrunk to fit; none over a column too narrow.
+    let labels = style.labels;
+    for (name, x0, x1, y, px) in [
+        (&labels.action, action_x, frame_x, top + HEAD_ROW / 2, 10.0),
+        (
+            &labels.speech,
+            second_x,
+            cell_x,
+            top + HEAD_ROW * 3 / 2,
+            11.0,
+        ),
+        (&labels.cell, cell_x, camera_x, top + HEAD_ROW / 2, 10.0),
+        (
+            &labels.camera,
+            camera_x,
+            right,
+            top + HEAD_ROW * 3 / 2,
+            10.0,
+        ),
+    ] {
+        if x1 - x0 >= 12 && !name.is_empty() {
+            page.text(
+                name,
+                (x0 + x1) as f32 / 2.0,
+                y as f32,
+                px,
+                Align::Center,
+                page.ink,
+                Some((x1 - x0 - 4) as f32),
+            );
+        }
+    }
     let letter = |i: i32| char::from(b'A' + (i % 26) as u8).to_string();
     for i in 0..n {
         for x0 in [action_x, cell_x] {
@@ -985,7 +1144,7 @@ fn draw_block(
     // Rows: a faint line each frame, darker each 6, heavy each second.
     for row in 0..=HALF as i32 {
         let frame = first + row as usize; // frames above this line
-        let y = grid + row * ROW;
+        let y = grid + row * row_h;
         let (weight, color) = if frame.is_multiple_of(fps) {
             (2, page.ink)
         } else if frame.is_multiple_of(6) {
@@ -1016,7 +1175,7 @@ fn draw_block(
     // Frame numbers every 2, seconds each second, ▸ each half second.
     for row in 0..HALF {
         let frame = first + row + 1;
-        let mid = (grid + row as i32 * ROW + ROW / 2) as f32;
+        let mid = (grid + row as i32 * row_h + row_h / 2) as f32;
         if frame.is_multiple_of(2) {
             page.text(
                 &frame.to_string(),
@@ -1028,10 +1187,10 @@ fn draw_block(
                 None,
             );
         }
-        if frame.is_multiple_of(fps) {
+        if frame.is_multiple_of(fps) && layout.second_col > 0 {
             page.text(
                 &(frame / fps).to_string(),
-                (second_x + SECOND_COL / 2) as f32,
+                (second_x + layout.second_col / 2) as f32,
                 mid,
                 11.0,
                 Align::Center,
@@ -1041,7 +1200,7 @@ fn draw_block(
         } else if frame.is_multiple_of((fps / 2).max(1)) {
             // ▸ right-aligned, its tip on the セリフ｜CELL line, centred on the
             // line between this frame and the next. (Drawn: not every font has it.)
-            let ty = grid + (row as i32 + 1) * ROW;
+            let ty = grid + (row as i32 + 1) * row_h;
             for dx in 0..6 {
                 page.vline(
                     cell_x - 6 + dx,
@@ -1061,11 +1220,18 @@ fn draw_block(
     // and frame numbers are covered by it, and only what the shoot has to
     // read — cel numbers, ×, hold lines — is reversed out of it afterwards.
     let band = (first < table.duration && table.duration <= first + HALF).then(|| {
-        let y = grid + (table.duration - first) as i32 * ROW;
+        let y = grid + (table.duration - first) as i32 * row_h;
         page.hline(action_x, right, y - 1, 3, page.pen);
         let pen = page.pen;
-        page.tint(action_x, y, right, y + END_BAND, pen, END_BAND_ALPHA);
-        (y, page.snapshot(action_x, y, right, y + END_BAND))
+        page.tint(
+            action_x,
+            y,
+            right,
+            y + END_BAND * row_h,
+            pen,
+            END_BAND_ALPHA,
+        );
+        (y, page.snapshot(action_x, y, right, y + END_BAND * row_h))
     });
 
     for (i, track) in table.tracks.iter().enumerate() {
@@ -1084,8 +1250,8 @@ fn draw_block(
             if frame >= limit {
                 break;
             }
-            let y = grid + row as i32 * ROW;
-            let mid = y + ROW / 2;
+            let y = grid + row as i32 * row_h;
+            let mid = y + row_h / 2;
             let here = track
                 .frames
                 .iter()
@@ -1139,7 +1305,7 @@ fn draw_block(
                     ),
                 }
             } else if value == NULL_CELL || long(true) {
-                hold(page, ax, y, value);
+                hold(page, ax, y, row_h, value);
             }
             if style.action_only {
                 continue;
@@ -1169,22 +1335,24 @@ fn draw_block(
                     Some(col as f32 - 4.0),
                 ),
                 // The wave after × at any length; a hold line only for a long hold.
-                None if value == NULL_CELL || long(numbers.is_some()) => hold(page, cx, y, value),
+                None if value == NULL_CELL || long(numbers.is_some()) => {
+                    hold(page, cx, y, row_h, value)
+                }
                 None => {}
             }
         }
     }
     if let Some((y, before)) = band {
-        page.reverse_out(action_x, y, right, y + END_BAND, &before);
+        page.reverse_out(action_x, y, right, y + END_BAND * row_h, &before);
     }
 }
 
 /// A held cel: a line down the middle; after ×, a wavy one.
-fn hold(page: &mut Page, cx: i32, y: i32, value: &str) {
+fn hold(page: &mut Page, cx: i32, y: i32, row: i32, value: &str) {
     if value == NULL_CELL {
-        page.wave(cx + 1, y, y + ROW + 1, page.pen);
+        page.wave(cx + 1, y, y + row + 1, page.pen);
     } else {
-        page.vline(cx, y, y + ROW + 1, 2, page.pen);
+        page.vline(cx, y, y + row + 1, 2, page.pen);
     }
 }
 
@@ -1277,7 +1445,8 @@ mod tests {
     #[test]
     fn a_cut_ending_on_the_last_row_gets_a_band() {
         // 帯は枠の下、grid + 72行 + 隙間 のところに来ます。
-        let band = BLOCK_TOP + 3 * HEAD_ROW + HALF as i32 * ROW + END_BAND - 1;
+        let row = Layout::default().row;
+        let band = BLOCK_TOP + 3 * HEAD_ROW + HALF as i32 * row + END_BAND * row - 1;
         let dark = |img: &RgbaImage, x0: u32, x1: u32| {
             (x0..x1)
                 .filter(|&x| img.get_pixel(x, band as u32).0[1] < 100)
@@ -1348,10 +1517,66 @@ mod tests {
             Err(e) => panic!("{e}"),
         };
         assert_eq!(images.len(), 2, "160 frames: two pages");
-        assert_eq!(images[0].dimensions(), (1240, H));
+        assert_eq!(images[0].dimensions(), (1240, 1754), "A4 at 150 dpi");
         // Something was written on the paper (lines, numbers).
         let inked = images[0].pixels().filter(|p| p[1] < 120).count();
         assert!(inked > 10_000, "{inked}");
+    }
+
+    /// A studio's own layout: the page follows the sizes, a box from the
+    /// geometry still hits its own frame and column, and the paper is drawn
+    /// at that size.
+    #[test]
+    fn a_layout_of_its_own_moves_the_columns_and_rows() {
+        let layout = Layout {
+            row: 24,
+            speech_col: 0,
+            camera_col: 120,
+            block_width: 600,
+            six_columns: 6,
+            ..Layout::default()
+        };
+        let g = Geometry::with_layout(160, 2, layout);
+        assert_eq!(g.columns, 6);
+        assert_eq!(g.page_size(), (1320, (250 + 54 + 72 * 24 + 82) as u32));
+        for frame in [0, 71, 72, 159] {
+            for column in [Column::Action, Column::Cell] {
+                let (page, r) = g.cell(column, 5, frame).unwrap();
+                assert_eq!(r.height, 24);
+                let spot = g.hit(page, r.x + r.width / 2, r.y + r.height / 2).unwrap();
+                assert_eq!((spot.column, spot.track, spot.frame), (column, 5, frame));
+            }
+        }
+        // 3 seconds a page whatever the columns.
+        let three = Layout {
+            sheet: SheetKind::Three,
+            ..Layout::default()
+        };
+        assert_eq!(Geometry::with_layout(160, 2, three).per_page, HALF);
+        assert_eq!(Geometry::with_layout(160, 2, three).columns, 10);
+        // Too wide fixed columns are taken back so the cel columns keep room.
+        let wide = Layout {
+            speech_col: 200,
+            camera_col: 200,
+            ..Layout::default()
+        }
+        .clamped();
+        assert!(wide.middle() + wide.camera_col <= wide.block_width / 2);
+
+        let header = Header {
+            layout,
+            labels: Labels {
+                speech: "台詞".into(),
+                ..Labels::default()
+            },
+            ..Header::default()
+        };
+        let sheet = xdts::from_str(SHEET).unwrap();
+        match render(&sheet, &header) {
+            Ok(images) => assert_eq!(images[0].dimensions(), g.page_size()),
+            Err(e) if e.to_string().contains("フォント") => {}
+            Err(e) => panic!("{e}"),
+        }
     }
 
     /// A track of A: a key, in-betweens (○) every other frame, the next key
