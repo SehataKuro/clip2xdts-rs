@@ -51,15 +51,15 @@ fn be64(b: &[u8]) -> u64 {
     u64::from_be_bytes(a)
 }
 
-struct Clip<'a> {
+pub(crate) struct Clip<'a> {
     data: &'a [u8],
-    db: Db<'a>,
+    pub(crate) db: Db<'a>,
     ext: HashMap<Vec<u8>, usize>,
 }
 
 impl<'a> Clip<'a> {
     /// ExternalChunk の中身（zlib 展開済み）
-    fn external(&self, id: &[u8]) -> Result<Option<Vec<u8>>, String> {
+    pub(crate) fn external(&self, id: &[u8]) -> Result<Option<Vec<u8>>, String> {
         let Some(&off) = self.ext.get(id) else {
             return Ok(None);
         };
@@ -86,7 +86,7 @@ impl<'a> Clip<'a> {
     }
 }
 
-fn uuid_key(v: &[u8], is_text: bool) -> String {
+pub(crate) fn uuid_key(v: &[u8], is_text: bool) -> String {
     if is_text {
         String::from_utf8_lossy(v)
             .replace('-', "")
@@ -97,12 +97,12 @@ fn uuid_key(v: &[u8], is_text: bool) -> String {
 }
 
 /// Python の round() と同じ偶数丸め
-fn round_frame(x: f64) -> i64 {
+pub(crate) fn round_frame(x: f64) -> i64 {
     x.round_ties_even() as i64
 }
 
 /// .clip を開く（SQLite と外部チャンクの位置）
-fn open(file: &[u8]) -> Result<Clip<'_>, String> {
+pub(crate) fn open(file: &[u8]) -> Result<Clip<'_>, String> {
     let db = Db::open(find_sqlite(file)?)?;
     let mut ext = HashMap::new();
     if db.has_table("ExternalChunk") {
@@ -116,7 +116,7 @@ fn open(file: &[u8]) -> Result<Clip<'_>, String> {
 }
 
 /// タイムラインの連結リストと、いま選んでいるタイムラインの位置
-fn timelines(db: &Db) -> Result<(Vec<Row>, usize), String> {
+pub(crate) fn timelines(db: &Db) -> Result<(Vec<Row>, usize), String> {
     if !db.has_table("AnimationCutBank") || !db.has_table("TimeLine") {
         return Err("アニメーションのタイムラインがありません".into());
     }
@@ -152,7 +152,7 @@ fn chosen(count: usize, current: usize, opt: &Options) -> std::ops::Range<usize>
 }
 
 /// タイムラインのトラックを レイヤーUUID で引けるようにする
-fn timeline_tracks<'a>(tl: &Row, track_rows: &'a [Row]) -> HashMap<String, &'a Row> {
+pub(crate) fn timeline_tracks<'a>(tl: &Row, track_rows: &'a [Row]) -> HashMap<String, &'a Row> {
     let tr_by_id: HashMap<i64, &Row> = track_rows.iter().map(|r| (r.int("MainId"), r)).collect();
     let mut tracks: HashMap<String, &Row> = HashMap::new();
     let mut tr = tl.int("FirstTrack");
@@ -274,7 +274,7 @@ pub fn cels_at(file: &[u8], frame: usize) -> Result<HashMap<String, Option<Strin
 /// 尺より前のコマ（マイナス）で最後に出ていたセルは 0 コマ目へ持ち越す（空セルは持ち越さない）。
 /// 尺以降の変化点は捨て、クリップ終端の空セルだけは尺を越えていても残す。
 /// 載せる変化点が 1 つも無いトラックは None（列ごと出さない）
-fn export_frames(
+pub(crate) fn export_frames(
     keys: Vec<(i64, Option<String>)>,
     end_frame: Option<i64>,
     duration: usize,
@@ -317,7 +317,7 @@ fn export_frames(
 
 /// アニメーションフォルダを (名前, UUIDキー) でパレット順に返す。`all` でなければ
 /// 表示中（親フォルダも表示）のものだけ
-fn anim_folders(db: &Db, all: bool) -> Result<Vec<(String, String)>, String> {
+pub(crate) fn anim_folders(db: &Db, all: bool) -> Result<Vec<(String, String)>, String> {
     let rows = db.rows("Layer")?;
     let by_id: HashMap<i64, &Row> = rows.iter().map(|r| (r.int("MainId"), r)).collect();
     let canvas = db.rows("Canvas")?;
@@ -392,7 +392,7 @@ struct CelClip {
 }
 
 /// 整数に十分近ければ整数に寄せる（浮動小数の誤差を消す）
-fn frame_coordinate(v: f64) -> f64 {
+pub(crate) fn frame_coordinate(v: f64) -> f64 {
     let r = v.round();
     if (v - r).abs() < 1e-7 { r } else { v }
 }
@@ -402,14 +402,14 @@ fn js_round(x: f64) -> f64 {
     (x + 0.5).floor()
 }
 
-fn num(node: &cmt::Node, name: &str) -> Result<f64, String> {
+pub(crate) fn num(node: &cmt::Node, name: &str) -> Result<f64, String> {
     node.child(name)
         .and_then(|n| n.f64())
         .filter(|v| v.is_finite())
         .ok_or_else(|| format!("mixer: {} の時間の値が読めません", node.name))
 }
 
-fn f64s(node: Option<&cmt::Node>) -> Option<Vec<f64>> {
+pub(crate) fn f64s(node: Option<&cmt::Node>) -> Option<Vec<f64>> {
     match node.map(|n| &n.val) {
         Some(cmt::Val::F64s(v)) => Some(v.clone()),
         Some(cmt::Val::I32s(v)) => Some(v.iter().map(|x| *x as f64).collect()),
@@ -520,7 +520,7 @@ fn cel_clip(c: &cmt::Node, fps: f64) -> Result<Option<CelClip>, String> {
 
 /// トラックの変化点 (コマ, セル名 / None=空セル) と、クリップ終端のコマを返す。
 /// コマはタイムラインの StartFrame を 0 とした値
-fn track_keys(
+pub(crate) fn track_keys(
     clip: &Clip,
     row: &Row,
     fps: f64,
