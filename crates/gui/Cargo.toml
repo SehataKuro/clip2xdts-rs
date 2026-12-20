@@ -3,6 +3,7 @@ name = "clip2xdts-gui"
 description = ".clip をドラッグ＆ドロップでタイムシートに変換する GUI"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 
 [[bin]]
 name = "clip2xdts-gui"

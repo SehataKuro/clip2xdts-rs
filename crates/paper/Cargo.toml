@@ -3,6 +3,7 @@ name = "clip2xdts-paper"
 description = "タイムシート (xdts::Sheet) を紙のタイムシートの形の画像にする"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 
 [dependencies]
 xdts = "0.3"
