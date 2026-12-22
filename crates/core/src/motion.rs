@@ -3,7 +3,7 @@
 //! アニメーションフォルダー、カメラワーク）まで、動画に描くためのもの
 
 use crate::clip::{
-    Clip, anim_folders, export_frames, f64s, frame_coordinate, num, open, round_frame,
+    Between, Clip, anim_folders, export_frames, f64s, frame_coordinate, num, open, round_frame,
     timeline_tracks, timelines as timeline_rows, track_keys, uuid_key,
 };
 use crate::cmt;
@@ -145,7 +145,7 @@ pub fn timelines(file: &[u8]) -> Result<Vec<Timeline>, String> {
             let Some(row) = tracks.get(uuid) else {
                 continue;
             };
-            let (keys, end_frame) = track_keys(&clip, row, fps, start, end)?;
+            let (keys, end_frame) = track_keys(&clip, row, fps, start, end, Between::NextFrame)?;
             let Some(frames) = export_frames(keys, end_frame, duration) else {
                 continue;
             };
