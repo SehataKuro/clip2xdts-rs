@@ -201,7 +201,7 @@ pub fn convert(file: &[u8], opt: &Options) -> Result<Vec<Sheet>, String> {
             let Some(row) = tracks.get(uuid) else {
                 continue;
             };
-            let (keys, end_frame) = track_keys(&clip, row, fps, start, end)?;
+            let (keys, end_frame) = track_keys(&clip, row, fps, start, end, Between::Refuse)?;
             let Some(frames) = export_frames(keys, end_frame, duration) else {
                 continue;
             };
@@ -256,7 +256,7 @@ pub fn cels_at(file: &[u8], frame: usize) -> Result<HashMap<String, Option<Strin
     for (_, uuid) in anim_folders(db, true)? {
         let cel = match tracks.get(&uuid) {
             Some(row) => {
-                let (keys, end_frame) = track_keys(&clip, row, fps, start, end)?;
+                let (keys, end_frame) = track_keys(&clip, row, fps, start, end, Between::NextFrame)?;
                 export_frames(keys, end_frame, duration)
                     .and_then(|frames| frames.into_iter().take_while(|(f, _)| *f <= frame).last())
                     .map(|(_, v)| v)
@@ -383,6 +383,15 @@ pub(crate) fn anim_folders(db: &Db, all: bool) -> Result<Vec<(String, String)>, 
 
 /// トラックの変化点 (コマ, セル名 / None=空セル) と、クリップ終端のコマ
 type TrackKeys = (Vec<(i64, Option<String>)>, Option<i64>);
+
+/// コマの途中にある変化点（CSP で伸縮したクリップにできる）の扱い
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Between {
+    /// エラーにする。タイムシートには書けないので、黙ってずらさない
+    Refuse,
+    /// それを過ぎた最初のコマから見えるものとする（コマの絵を描くとき）
+    NextFrame,
+}
 
 /// ActionNodeClip 1 本ぶんのセル露出。フレームはタイムラインの絶対フレーム（丸め前）
 struct CelClip {
@@ -526,6 +535,7 @@ pub(crate) fn track_keys(
     fps: f64,
     tl_start: f64,
     tl_end: f64,
+    between: Between,
 ) -> Result<TrackKeys, String> {
     let mut raw = None;
     for col in ["TrackActionMixer2", "TrackActionMixer"] {
@@ -540,11 +550,17 @@ pub(crate) fn track_keys(
     let Some(raw) = raw else {
         return Ok((vec![(0, None)], None));
     };
-    mixer_keys(&cmt::parse(&raw)?, fps, tl_start, tl_end)
+    mixer_keys(&cmt::parse(&raw)?, fps, tl_start, tl_end, between)
 }
 
 /// TrackActionMixer の木から、トラックの変化点とクリップ終端のコマを組み立てる
-fn mixer_keys(doc: &cmt::Node, fps: f64, tl_start: f64, tl_end: f64) -> Result<TrackKeys, String> {
+fn mixer_keys(
+    doc: &cmt::Node,
+    fps: f64,
+    tl_start: f64,
+    tl_end: f64,
+    between: Between,
+) -> Result<TrackKeys, String> {
     let mut nodes = Vec::new();
     doc.find_all("ActionNodeClip", &mut nodes);
     let mut clips = Vec::new();
@@ -585,13 +601,21 @@ fn mixer_keys(doc: &cmt::Node, fps: f64, tl_start: f64, tl_end: f64) -> Result<T
     let to_int = |f: f64, what: &str| -> Result<i64, String> {
         let r = js_round(f);
         if (f - r).abs() >= 1e-3 {
+            if between == Between::NextFrame {
+                return Ok(f.ceil() as i64);
+            }
             return Err(format!("{}が整数フレームに一致しません", what));
         }
         Ok(r as i64)
     };
-    let mut keys = Vec::with_capacity(events.len());
+    let mut keys: Vec<(i64, Option<String>)> = Vec::with_capacity(events.len());
     for (f, v) in events {
-        keys.push((to_int(f - tl_start, "セル露出の位置")?, v));
+        let f = to_int(f - tl_start, "セル露出の位置")?;
+        // 同じコマに寄った変化点は、後のものが見える
+        match keys.last_mut() {
+            Some(last) if last.0 == f => last.1 = v,
+            _ => keys.push((f, v)),
+        }
     }
     let raw_end = clips
         .iter()
@@ -681,7 +705,7 @@ mod tests {
     }
 
     fn sheet_frames(doc: &Node, duration: usize) -> Vec<(usize, String)> {
-        let (keys, end) = mixer_keys(doc, 24.0, 0.0, duration as f64).unwrap();
+        let (keys, end) = mixer_keys(doc, 24.0, 0.0, duration as f64, Between::Refuse).unwrap();
         export_frames(keys, end, duration).unwrap()
     }
 
@@ -821,6 +845,26 @@ mod tests {
             cel_clip_node((0.0, 20.0), (0.0, 20.0), &[(0.0, "1")]),
             cel_clip_node((10.0, 30.0), (0.0, 20.0), &[(0.0, "2")]),
         ]);
-        assert!(mixer_keys(&doc, 24.0, 0.0, 30.0).is_err());
+        assert!(mixer_keys(&doc, 24.0, 0.0, 30.0, Between::Refuse).is_err());
+    }
+
+    /// 伸縮したクリップ（1.275 倍）の変化点はコマの途中に来る。シートにはできないが、
+    /// コマの絵ではそれを過ぎた最初のコマから見える
+    #[test]
+    fn changes_between_frames_show_from_the_next_frame() {
+        let doc = general(vec![cel_clip_node(
+            (0.0, 10.2),
+            (0.0, 8.0),
+            &[(0.0, "1"), (2.0, "2"), (4.0, "3"), (4.5, "4")],
+        )]);
+        assert!(mixer_keys(&doc, 24.0, 0.0, 12.0, Between::Refuse).is_err());
+        let (keys, end) = mixer_keys(&doc, 24.0, 0.0, 12.0, Between::NextFrame).unwrap();
+        // 2.55 → 3、5.1 と 5.7375 → 6（後の 4 が見える）、終わりの 10.2 → 11
+        let cel = |v: &str| Some(v.to_string());
+        assert_eq!(
+            keys,
+            [(0, cel("1")), (3, cel("2")), (6, cel("4")), (11, None)]
+        );
+        assert_eq!(end, Some(11));
     }
 }

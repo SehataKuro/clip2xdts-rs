@@ -1,9 +1,9 @@
 //! コマごとの絵の材料: 各アニメーションフォルダーがそのコマに出しているセルと、
-//! 2D カメラの位置・拡大率・回転。タイムシートには載らないもの（LO の中の
+//! 2D カメラとレイヤーの位置・拡大率・回転。タイムシートには載らないもの（LO の中の
 //! アニメーションフォルダー、カメラワーク）まで、動画に描くためのもの
 
 use crate::clip::{
-    Clip, anim_folders, export_frames, f64s, frame_coordinate, num, open, round_frame,
+    Between, Clip, anim_folders, export_frames, f64s, frame_coordinate, num, open, round_frame,
     timeline_tracks, timelines as timeline_rows, track_keys, uuid_key,
 };
 use crate::cmt;
@@ -22,6 +22,9 @@ pub struct Timeline {
     pub cels: HashMap<String, Vec<Option<String>>>,
     /// このタイムラインでキーを持つ 2D カメラ
     pub cameras: Vec<Camera>,
+    /// このタイムラインで位置のキーを持つ、カメラ以外のレイヤーとフォルダー。
+    /// 表示していないものも含む
+    pub moves: Vec<Move>,
 }
 
 /// 2D カメラ 1 台。カメラワークが動かすのは、このカメラフォルダーの中のレイヤーだけ
@@ -30,6 +33,20 @@ pub struct Camera {
     /// カメラフォルダーのレイヤー UUID
     pub folder: String,
     pub name: String,
+    curves: Curves,
+}
+
+/// キーフレームで動くレイヤー 1 枚（フォルダーなら中身ごと動く）
+#[derive(Clone, Debug)]
+pub struct Move {
+    /// レイヤー UUID
+    pub layer: String,
+    pub name: String,
+    curves: Curves,
+}
+
+#[derive(Clone, Debug)]
+struct Curves {
     center: [Curve; 2],
     position: [Curve; 2],
     scale: Curve,
@@ -64,9 +81,62 @@ impl Pose {
     }
 }
 
+/// あるコマのレイヤー。レイヤーの絵の `center` の点が、用紙の `position` に来る。
+/// 絵は `center` のまわりで `scale` 倍になり、`rotation` 度（下向きの y 軸で
+/// 時計回り）回っている
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Placement {
+    /// 用紙の座標（ピクセル）
+    pub position: (f64, f64),
+    /// 動かす前のレイヤーの座標（ピクセル）
+    pub center: (f64, f64),
+    /// パーセント
+    pub scale: f64,
+    /// 度
+    pub rotation: f64,
+}
+
+impl Placement {
+    /// 用紙の点 (x, y) に見えている、動かす前のレイヤーの点。拡大率が 0 なら
+    /// 有限の値にならない
+    pub fn layer_point(&self, x: f64, y: f64) -> (f64, f64) {
+        let s = self.scale / 100.0;
+        let (dx, dy) = (x - self.position.0, y - self.position.1);
+        let (sin, cos) = self.rotation.to_radians().sin_cos();
+        (
+            self.center.0 + (dx * cos + dy * sin) / s,
+            self.center.1 + (dy * cos - dx * sin) / s,
+        )
+    }
+}
+
 impl Camera {
     /// `frame` コマ目（0 起点）のカメラ
     pub fn at(&self, frame: f64) -> Pose {
+        self.curves.at(frame)
+    }
+}
+
+impl Move {
+    /// `frame` コマ目（0 起点）のレイヤー
+    pub fn at(&self, frame: f64) -> Placement {
+        let Pose {
+            position,
+            center,
+            scale,
+            rotation,
+        } = self.curves.at(frame);
+        Placement {
+            position,
+            center,
+            scale,
+            rotation,
+        }
+    }
+}
+
+impl Curves {
+    fn at(&self, frame: f64) -> Pose {
         Pose {
             position: (self.position[0].at(frame), self.position[1].at(frame)),
             center: (self.center[0].at(frame), self.center[1].at(frame)),
@@ -131,7 +201,7 @@ pub fn timelines(file: &[u8]) -> Result<Vec<Timeline>, String> {
     let db = &clip.db;
     let (tls, _) = timeline_rows(db)?;
     let folders = anim_folders(db, true)?;
-    let cameras = camera_folders(&clip)?;
+    let layers = moving_layers(&clip)?;
     let track_rows = db.rows("Track")?;
     let mut out = Vec::new();
     for tl in &tls {
@@ -145,24 +215,43 @@ pub fn timelines(file: &[u8]) -> Result<Vec<Timeline>, String> {
             let Some(row) = tracks.get(uuid) else {
                 continue;
             };
-            let (keys, end_frame) = track_keys(&clip, row, fps, start, end)?;
+            let (keys, end_frame) = track_keys(&clip, row, fps, start, end, Between::NextFrame)?;
             let Some(frames) = export_frames(keys, end_frame, duration) else {
                 continue;
             };
             cels.insert(uuid.clone(), per_frame(&frames, duration));
         }
-        let mut found = Vec::new();
-        for (uuid, name) in &cameras {
-            if let Some(row) = tracks.get(uuid)
-                && let Some(camera) = camera(&clip, row, uuid, name, fps, start)?
-            {
-                found.push(camera);
+        let (mut cameras, mut moves) = (Vec::new(), Vec::new());
+        for (uuid, name, is_camera) in &layers {
+            let Some(row) = tracks.get(uuid) else {
+                continue;
+            };
+            // 読めないレイヤーのトラックは飛ばす。カメラは今までどおりエラーにする
+            let curves = match curves(&clip, row, fps, start) {
+                Err(_) if !is_camera => continue,
+                read => read?,
+            };
+            let Some(curves) = curves else { continue };
+            let (id, name) = (uuid.clone(), name.clone());
+            if *is_camera {
+                cameras.push(Camera {
+                    folder: id,
+                    name,
+                    curves,
+                });
+            } else {
+                moves.push(Move {
+                    layer: id,
+                    name,
+                    curves,
+                });
             }
         }
         out.push(Timeline {
             duration,
             cels,
-            cameras: found,
+            cameras,
+            moves,
         });
     }
     Ok(out)
@@ -181,62 +270,38 @@ fn per_frame(frames: &[(usize, String)], duration: usize) -> Vec<Option<String>>
     out
 }
 
-/// 2D カメラフォルダー: (レイヤー UUID, 名前)
-fn camera_folders(clip: &Clip) -> Result<Vec<(String, String)>, String> {
+/// すべてのレイヤー: (レイヤー UUID, 名前, 2D カメラフォルダーか)
+fn moving_layers(clip: &Clip) -> Result<Vec<(String, String, bool)>, String> {
     let mut out = Vec::new();
     for r in clip.db.rows("Layer")? {
-        if r.int("LayerType") & 512 != 0 && r.int("LayerFolder") & 1 != 0 {
-            let uuid = r.get("LayerUuid");
-            let Some(key) = uuid
-                .as_bytes()
-                .map(|b| uuid_key(b, uuid.as_str().is_some()))
-            else {
-                continue;
-            };
-            let name = r.get("LayerName").as_str().unwrap_or("").to_string();
-            out.push((key, name));
-        }
+        let uuid = r.get("LayerUuid");
+        let Some(key) = uuid
+            .as_bytes()
+            .map(|b| uuid_key(b, uuid.as_str().is_some()))
+        else {
+            continue;
+        };
+        let camera = r.int("LayerType") & 512 != 0 && r.int("LayerFolder") & 1 != 0;
+        let name = r.get("LayerName").as_str().unwrap_or("").to_string();
+        out.push((key, name, camera));
     }
     Ok(out)
 }
 
-/// カメラのトラックを読む。位置と中心のキーが無いカメラは `None`
-fn camera(
-    clip: &Clip,
-    row: &Row,
-    uuid: &str,
-    name: &str,
-    fps: f64,
-    tl_start: f64,
-) -> Result<Option<Camera>, String> {
-    let mut raw = None;
+/// トラックの位置・拡大率・回転を読む。位置と中心のキーが無ければ `None`
+fn curves(clip: &Clip, row: &Row, fps: f64, tl_start: f64) -> Result<Option<Curves>, String> {
     for col in ["TrackActionMixer2", "TrackActionMixer"] {
         if let Some(id) = row.get(col).as_bytes()
-            && let Some(d) = clip.external(id)?
+            && let Some(raw) = clip.external(id)?
         {
-            raw = Some(d);
-            break;
+            return Ok(curves_from_mixer(&cmt::parse(&raw)?, fps, tl_start));
         }
     }
-    let Some(raw) = raw else {
-        return Ok(None);
-    };
-    Ok(camera_from_mixer(&cmt::parse(&raw)?, fps, tl_start).map(
-        |(center, position, scale, rotation)| Camera {
-            folder: uuid.to_string(),
-            name: name.to_string(),
-            center,
-            position,
-            scale,
-            rotation,
-        },
-    ))
+    Ok(None)
 }
 
-type Curves = ([Curve; 2], [Curve; 2], Curve, Curve);
-
-/// TrackActionMixer の木から、カメラの曲線（中心・位置・拡大率・回転）を組み立てる
-fn camera_from_mixer(doc: &cmt::Node, fps: f64, tl_start: f64) -> Option<Curves> {
+/// TrackActionMixer の木から、カメラやレイヤーの曲線（中心・位置・拡大率・回転）を組み立てる
+fn curves_from_mixer(doc: &cmt::Node, fps: f64, tl_start: f64) -> Option<Curves> {
     let mut nodes = Vec::new();
     doc.find_all("ActionNodeClip", &mut nodes);
     // (種類, 軸) → キー。クリップが複数あれば、どれのキーも同じ曲線に並べる
@@ -324,7 +389,12 @@ fn camera_from_mixer(doc: &cmt::Node, fps: f64, tl_start: f64) -> Option<Curves>
         .unwrap_or_else(|| Curve::constant(params.get("ImageScale").copied().unwrap_or(100.0)));
     let rotation = take("ImageRotation", "")
         .unwrap_or_else(|| Curve::constant(params.get("ImageRotation").copied().unwrap_or(0.0)));
-    Some((center, position, scale, rotation))
+    Some(Curves {
+        center,
+        position,
+        scale,
+        rotation,
+    })
 }
 
 #[cfg(test)]
@@ -425,14 +495,10 @@ mod tests {
     }
 
     fn sample_camera() -> Camera {
-        let (center, position, scale, rotation) = camera_from_mixer(&sample(), 24.0, 0.0).unwrap();
         Camera {
             folder: String::new(),
             name: String::new(),
-            center,
-            position,
-            scale,
-            rotation,
+            curves: curves_from_mixer(&sample(), 24.0, 0.0).unwrap(),
         }
     }
 
@@ -497,6 +563,47 @@ mod tests {
         assert_eq!(pose.paper_point(0.0, 0.0), (72.0, 54.0));
     }
 
+    /// レイヤーはカメラと逆向き: 右へ動かせば絵が右へ行き、拡大率が上がれば大きくなる
+    #[test]
+    fn a_layer_moves_its_picture() {
+        let still = Placement {
+            position: (50.0, 40.0),
+            center: (50.0, 40.0),
+            scale: 100.0,
+            rotation: 0.0,
+        };
+        assert_eq!(still.layer_point(7.0, 9.0), (7.0, 9.0));
+        let moved = Placement {
+            position: (60.0, 45.0),
+            ..still
+        };
+        assert_eq!(moved.layer_point(17.0, 14.0), (7.0, 9.0));
+        let larger = Placement {
+            scale: 200.0,
+            ..still
+        };
+        assert_eq!(larger.layer_point(70.0, 40.0), (60.0, 40.0));
+        // 右の点は、時計回りに 90 度で下に来る
+        let turned = Placement {
+            rotation: 90.0,
+            ..still
+        };
+        let (x, y) = turned.layer_point(50.0, 50.0);
+        assert!((x - 60.0).abs() < 1e-9 && (y - 40.0).abs() < 1e-9);
+
+        let layer = Move {
+            layer: String::new(),
+            name: String::new(),
+            curves: curves_from_mixer(&sample(), 24.0, 0.0).unwrap(),
+        };
+        let at = layer.at(12.0);
+        assert_eq!(
+            (at.position, at.center),
+            ((260.0, 174.0), (160.0, 120.0))
+        );
+        assert_eq!((at.scale, at.rotation), (120.0, 15.0));
+    }
+
     #[test]
     fn a_camera_without_position_keys_is_none() {
         let doc = node(
@@ -525,7 +632,7 @@ mod tests {
                 ],
             )],
         );
-        assert!(camera_from_mixer(&doc, 24.0, 0.0).is_none());
+        assert!(curves_from_mixer(&doc, 24.0, 0.0).is_none());
     }
 
     #[test]
