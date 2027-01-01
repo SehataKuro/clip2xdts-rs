@@ -27,6 +27,8 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use xdts::{NULL_CELL, Sheet, TimeTable, Track};
 
+pub mod form;
+
 type Result<T> = std::result::Result<T, String>;
 
 fn safety(message: impl Into<String>) -> String {
@@ -431,15 +433,15 @@ impl Page<'_> {
 
     /// A wavy vertical line around `x`; its phase follows `y` on the page, so
     /// waves drawn row by row join up.
-    fn wave(&mut self, x: i32, y0: i32, y1: i32, color: [u8; 3]) {
-        const PERIOD: f32 = 18.0;
-        const AMPLITUDE: f32 = 3.0;
+    fn wave(&mut self, x: i32, y0: i32, y1: i32, color: [u8; 3], u: f32) {
+        let (period, amplitude) = (18.0 * u, 3.0 * u);
+        let thick = u.round().max(1.0) as i32;
         let at =
-            |y: i32| (AMPLITUDE * (y as f32 * std::f32::consts::TAU / PERIOD).sin()).round() as i32;
+            |y: i32| (amplitude * (y as f32 * std::f32::consts::TAU / period).sin()).round() as i32;
         for y in y0..y1 {
             // Join to the row above so the steep parts have no gaps.
             let (a, b) = (at(y - 1), at(y));
-            self.fill(x + a.min(b) - 1, y, x + a.max(b) + 1, y + 1, color);
+            self.fill(x + a.min(b) - thick, y, x + a.max(b) + thick, y + 1, color);
         }
     }
 
@@ -646,14 +648,19 @@ fn draw_header(
 }
 
 /// A ring (原画) or a triangle (中割参考) around a number in the ACTION column.
-fn keyed(page: &mut Page, cx: i32, mid: i32, number: &str, triangle: bool) {
+fn keyed(page: &mut Page, cx: i32, mid: i32, number: &str, triangle: bool, u: f32) {
     let (fx, fy) = (cx as f32, mid as f32);
     if triangle {
-        let corners = [(fx, fy - 9.0), (fx - 9.5, fy + 7.0), (fx + 9.5, fy + 7.0)];
+        let corners = [
+            (fx, fy - 9.0 * u),
+            (fx - 9.5 * u, fy + 7.0 * u),
+            (fx + 9.5 * u, fy + 7.0 * u),
+        ];
+        let steps = (40.0 * u).ceil() as i32;
         for k in 0..3 {
             let ((x0, y0), (x1, y1)) = (corners[k], corners[(k + 1) % 3]);
-            for s in 0..=40 {
-                let t = s as f32 / 40.0;
+            for s in 0..=steps {
+                let t = s as f32 / steps as f32;
                 page.blend(
                     (x0 + (x1 - x0) * t).round() as i32,
                     (y0 + (y1 - y0) * t).round() as i32,
@@ -665,15 +672,23 @@ fn keyed(page: &mut Page, cx: i32, mid: i32, number: &str, triangle: bool) {
         page.text(
             number,
             fx,
-            fy + 2.0,
-            8.0,
+            fy + 2.0 * u,
+            8.0 * u,
             Align::Center,
             page.pen,
-            Some(10.0),
+            Some(10.0 * u),
         );
     } else {
-        ring(page, cx, mid, 8.5, false);
-        page.text(number, fx, fy, 9.0, Align::Center, page.pen, Some(13.0));
+        ring(page, cx, mid, 8.5 * u, false);
+        page.text(
+            number,
+            fx,
+            fy,
+            9.0 * u,
+            Align::Center,
+            page.pen,
+            Some(13.0 * u),
+        );
     }
 }
 
@@ -920,21 +935,8 @@ pub fn render(sheet: &Sheet, header: &Header) -> Result<Vec<RgbaImage>> {
     let (width, height) = geometry.page_size();
     let fps = header.fps.max(1) as usize;
     let douga: Vec<Douga> = table.tracks.iter().map(Douga::of).collect();
-    // Of the two 中割 marks, the one used more is drawn ・, the other a small ○.
-    let used = |kind: &str| {
-        table
-            .tracks
-            .iter()
-            .flat_map(|t| &t.frames)
-            .filter(|(_, c)| c.value == kind)
-            .count()
-    };
     let style = Style {
-        dot: if used(TICK_1) >= used(TICK_2) {
-            TICK_1
-        } else {
-            TICK_2
-        },
+        dot: dot_of(table),
         action_only: header.action_only,
         hold: header.hold,
         layout,
@@ -980,6 +982,19 @@ pub fn render(sheet: &Sheet, header: &Header) -> Result<Vec<RgbaImage>> {
         out.push(page.img);
     }
     Ok(out)
+}
+
+/// Of the two 中割 marks, the one used more is drawn ・, the other a small ○.
+fn dot_of(table: &TimeTable) -> &'static str {
+    let used = |kind: &str| {
+        let cells = table.tracks.iter().flat_map(|t| &t.frames);
+        cells.filter(|(_, c)| c.value == kind).count()
+    };
+    if used(TICK_1) >= used(TICK_2) {
+        TICK_1
+    } else {
+        TICK_2
+    }
 }
 
 /// How the marks are drawn on every page.
@@ -1229,44 +1244,79 @@ fn draw_block(
         }
     }
 
+    let grid = Grid {
+        rows: (0..=HALF as i32).map(|row| grid + row * row_h).collect(),
+        action: (0..=n).map(|i| action_x + i * col).collect(),
+        cell: (0..=n).map(|i| cell_x + i * col).collect(),
+        left: action_x,
+        right,
+        first,
+        skip: 0,
+        unit: 1.0,
+    };
+    write_block(page, &grid, table, douga, style);
+}
+
+/// Where the rows and columns of one block are, whoever printed it.
+struct Grid {
+    /// The line above each row, and the one under the last.
+    rows: Vec<i32>,
+    /// The edges of the 原画 and 動画 columns (one more than the columns;
+    /// empty: the paper has no such group).
+    action: Vec<i32>,
+    cell: Vec<i32>,
+    /// The whole block, CAMERA and all.
+    left: i32,
+    right: i32,
+    /// The frame of the first row, and the cel column the first one holds.
+    first: usize,
+    skip: usize,
+    /// The size of the marks: 1 on this crate's own paper.
+    unit: f32,
+}
+
+/// Write the cels, and the end of the cut, on a block that is printed already.
+fn write_block(page: &mut Page, b: &Grid, table: &TimeTable, douga: &[Douga], style: &Style) {
+    let (first, u) = (b.first, b.unit);
+    let count = b.rows.len().saturating_sub(1);
+    let px = |v: f32| (v * u).round().max(1.0) as i32;
+    let middle = |edges: &[i32], i: usize| match edges.get(i..i + 2) {
+        Some([a, b]) => Some(((a + b) / 2, b - a)),
+        _ => None,
+    };
     // The end of the cut, across the whole block. Drawn on the block the cut
     // ends *in*, the bottom row included: a cut of exactly 72 or 144 frames
     // used to fall between two blocks and get no line at all. It goes down
     // here, over the printed grid and under the marks: the sheet's own rules
     // and frame numbers are covered by it, and only what the shoot has to
     // read — cel numbers, ×, hold lines — is reversed out of it afterwards.
-    let band = (first < table.duration && table.duration <= first + HALF).then(|| {
-        let y = grid + (table.duration - first) as i32 * row_h;
-        page.hline(action_x, right, y - 1, 3, page.pen);
+    let band = (first < table.duration && table.duration <= first + count).then(|| {
+        let y = b.rows[table.duration - first];
+        // Two rows deep, past the last row too.
+        let end = y + END_BAND * (b.rows[count] - b.rows[0]) / count as i32;
+        page.hline(b.left, b.right, y - px(1.0), px(3.0), page.pen);
         let pen = page.pen;
-        page.tint(
-            action_x,
-            y,
-            right,
-            y + END_BAND * row_h,
-            pen,
-            END_BAND_ALPHA,
-        );
-        (y, page.snapshot(action_x, y, right, y + END_BAND * row_h))
+        page.tint(b.left, y, b.right, end, pen, END_BAND_ALPHA);
+        (y, end, page.snapshot(b.left, y, b.right, end))
     });
 
-    for (i, track) in table.tracks.iter().enumerate() {
-        let i = i as i32;
-        let ax = action_x + i * col + col / 2;
-        let cx = cell_x + i * col + col / 2;
-        let numbers = douga.get(i as usize).and_then(|d| d.0.as_ref());
+    for (i, track) in table.tracks.iter().enumerate().skip(b.skip) {
+        let action = middle(&b.action, i - b.skip);
+        let cell = middle(&b.cell, i - b.skip);
+        let numbers = douga.get(i).and_then(|d| d.0.as_ref());
         // 終了より後に原画が来ることはあります。あっていいものなので、
         // 切らずにそのまま描きます（敷いた薄い色の上に乗ります）。欄が
         // 空になったところで止めるので、止め線が紙の下まで伸びることは
         // ありません。
         let last = track.frames.iter().map(|(f, _)| *f).max().unwrap_or(0);
         let limit = table.duration.max(last + 1);
-        for row in 0..HALF {
+        for row in 0..count {
             let frame = first + row;
             if frame >= limit {
                 break;
             }
-            let y = grid + row as i32 * row_h;
+            let y = b.rows[row];
+            let row_h = b.rows[row + 1] - y;
             let mid = y + row_h / 2;
             let here = track
                 .frames
@@ -1283,19 +1333,22 @@ fn draw_block(
             // held and a wave after ×. ○ ● are drawings of their own, so they break
             // the hold here as they do in the 動画 column: a key with in-betweens
             // under it is not held, however far the next key is.
+            let (ax, col) = action.unwrap_or_default();
             let long = |ticks: bool| held_for(track, frame, ticks, table.duration) >= style.hold;
-            if let Some(t) = tick {
+            if action.is_none() {
+                // No 原画 column for it on this paper.
+            } else if let Some(t) = tick {
                 if t.value == style.dot {
-                    ring(page, ax, mid, 2.2, true);
+                    ring(page, ax, mid, 2.2 * u, true);
                 } else {
-                    ring(page, ax, mid, 3.2, false);
+                    ring(page, ax, mid, 3.2 * u, false);
                 }
             } else if starts && value == NULL_CELL {
                 page.text(
                     "×",
                     ax as f32,
                     mid as f32,
-                    14.0,
+                    14.0 * u,
                     Align::Center,
                     page.pen,
                     None,
@@ -1308,24 +1361,25 @@ fn draw_block(
                         mid,
                         value,
                         cell.options.iter().any(|o| o == REFERENCEFRAME),
+                        u,
                     ),
                     // Held from the block before: the number again, not a new key.
                     None => page.text(
                         value,
                         ax as f32,
                         mid as f32,
-                        12.0,
+                        12.0 * u,
                         Align::Center,
                         page.pen,
                         Some(col as f32 - 4.0),
                     ),
                 }
             } else if value == NULL_CELL || long(true) {
-                hold(page, ax, y, row_h, value);
+                hold(page, ax, y, row_h, value, u);
             }
-            if style.action_only {
+            let Some((cx, col)) = cell.filter(|_| !style.action_only) else {
                 continue;
-            }
+            };
 
             // 動画: the number where a drawing starts (an in-between too), a
             // line while held, × and a wave.
@@ -1345,30 +1399,31 @@ fn draw_block(
                     &text,
                     cx as f32,
                     mid as f32,
-                    14.0,
+                    14.0 * u,
                     Align::Center,
                     page.pen,
                     Some(col as f32 - 4.0),
                 ),
                 // The wave after × at any length; a hold line only for a long hold.
                 None if value == NULL_CELL || long(numbers.is_some()) => {
-                    hold(page, cx, y, row_h, value)
+                    hold(page, cx, y, row_h, value, u)
                 }
                 None => {}
             }
         }
     }
-    if let Some((y, before)) = band {
-        page.reverse_out(action_x, y, right, y + END_BAND * row_h, &before);
+    if let Some((y, end, before)) = band {
+        page.reverse_out(b.left, y, b.right, end, &before);
     }
 }
 
 /// A held cel: a line down the middle; after ×, a wavy one.
-fn hold(page: &mut Page, cx: i32, y: i32, row: i32, value: &str) {
+fn hold(page: &mut Page, cx: i32, y: i32, row: i32, value: &str, u: f32) {
+    let weight = (2.0 * u).round().max(1.0) as i32;
     if value == NULL_CELL {
-        page.wave(cx + 1, y, y + row + 1, page.pen);
+        page.wave(cx + 1, y, y + row + 1, page.pen, u);
     } else {
-        page.vline(cx, y, y + row + 1, 2, page.pen);
+        page.vline(cx - (weight - 1) / 2, y, y + row + 1, weight, page.pen);
     }
 }
 
