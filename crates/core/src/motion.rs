@@ -23,7 +23,7 @@ pub struct Timeline {
     /// このタイムラインでキーを持つ 2D カメラ
     pub cameras: Vec<Camera>,
     /// このタイムラインで位置のキーを持つ、カメラ以外のレイヤーとフォルダー。
-    /// 表示していないものも含む
+    /// 表示していないものも含む。キーフレームを無効にしているものは入らない
     pub moves: Vec<Move>,
 }
 
@@ -42,6 +42,9 @@ pub struct Move {
     /// レイヤー UUID
     pub layer: String,
     pub name: String,
+    /// CLIP に入っている絵が、もう用紙に置いて描いたものなら、その置き方。画像の
+    /// レイヤーにあり、どのコマの位置とも別。ほかは動かす前のまま（`None`）
+    pub drawn: Option<Placement>,
     curves: Curves,
 }
 
@@ -50,6 +53,8 @@ struct Curves {
     center: [Curve; 2],
     position: [Curve; 2],
     scale: Curve,
+    /// 縦の拡大率（横と別のとき）。画像のレイヤーにある
+    scale_y: Option<Curve>,
     rotation: Curve,
 }
 
@@ -82,7 +87,7 @@ impl Pose {
 }
 
 /// あるコマのレイヤー。レイヤーの絵の `center` の点が、用紙の `position` に来る。
-/// 絵は `center` のまわりで `scale` 倍になり、`rotation` 度（下向きの y 軸で
+/// 絵は `center` のまわりで `scale` 倍（横, 縦）になり、`rotation` 度（下向きの y 軸で
 /// 時計回り）回っている
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Placement {
@@ -90,8 +95,8 @@ pub struct Placement {
     pub position: (f64, f64),
     /// 動かす前のレイヤーの座標（ピクセル）
     pub center: (f64, f64),
-    /// パーセント
-    pub scale: f64,
+    /// パーセント（横, 縦）
+    pub scale: (f64, f64),
     /// 度
     pub rotation: f64,
 }
@@ -100,12 +105,22 @@ impl Placement {
     /// 用紙の点 (x, y) に見えている、動かす前のレイヤーの点。拡大率が 0 なら
     /// 有限の値にならない
     pub fn layer_point(&self, x: f64, y: f64) -> (f64, f64) {
-        let s = self.scale / 100.0;
         let (dx, dy) = (x - self.position.0, y - self.position.1);
         let (sin, cos) = self.rotation.to_radians().sin_cos();
         (
-            self.center.0 + (dx * cos + dy * sin) / s,
-            self.center.1 + (dy * cos - dx * sin) / s,
+            self.center.0 + (dx * cos + dy * sin) / (self.scale.0 / 100.0),
+            self.center.1 + (dy * cos - dx * sin) / (self.scale.1 / 100.0),
+        )
+    }
+
+    /// 動かす前のレイヤーの点 (x, y) が来る用紙の点（`layer_point` の逆）
+    pub fn paper_point(&self, x: f64, y: f64) -> (f64, f64) {
+        let dx = (x - self.center.0) * self.scale.0 / 100.0;
+        let dy = (y - self.center.1) * self.scale.1 / 100.0;
+        let (sin, cos) = self.rotation.to_radians().sin_cos();
+        (
+            self.position.0 + dx * cos - dy * sin,
+            self.position.1 + dx * sin + dy * cos,
         )
     }
 }
@@ -120,22 +135,27 @@ impl Camera {
 impl Move {
     /// `frame` コマ目（0 起点）のレイヤー
     pub fn at(&self, frame: f64) -> Placement {
+        self.curves.placement(frame)
+    }
+}
+
+impl Curves {
+    fn placement(&self, frame: f64) -> Placement {
         let Pose {
             position,
             center,
             scale,
             rotation,
-        } = self.curves.at(frame);
+        } = self.at(frame);
+        let scale_y = self.scale_y.as_ref().map_or(scale, |c| c.at(frame));
         Placement {
             position,
             center,
-            scale,
+            scale: (scale, scale_y),
             rotation,
         }
     }
-}
 
-impl Curves {
     fn at(&self, frame: f64) -> Pose {
         Pose {
             position: (self.position[0].at(frame), self.position[1].at(frame)),
@@ -222,18 +242,18 @@ pub fn timelines(file: &[u8]) -> Result<Vec<Timeline>, String> {
             cels.insert(uuid.clone(), per_frame(&frames, duration));
         }
         let (mut cameras, mut moves) = (Vec::new(), Vec::new());
-        for (uuid, name, is_camera) in &layers {
+        for (uuid, name, kind, drawn) in &layers {
             let Some(row) = tracks.get(uuid) else {
                 continue;
             };
             // 読めないレイヤーのトラックは飛ばす。カメラは今までどおりエラーにする
             let curves = match curves(&clip, row, fps, start) {
-                Err(_) if !is_camera => continue,
+                Err(_) if *kind != Kind::Camera => continue,
                 read => read?,
             };
             let Some(curves) = curves else { continue };
             let (id, name) = (uuid.clone(), name.clone());
-            if *is_camera {
+            if *kind == Kind::Camera {
                 cameras.push(Camera {
                     folder: id,
                     name,
@@ -243,6 +263,7 @@ pub fn timelines(file: &[u8]) -> Result<Vec<Timeline>, String> {
                 moves.push(Move {
                     layer: id,
                     name,
+                    drawn: *drawn,
                     curves,
                 });
             }
@@ -270,8 +291,82 @@ fn per_frame(frames: &[(usize, String)], duration: usize) -> Vec<Option<String>>
     out
 }
 
-/// すべてのレイヤー: (レイヤー UUID, 名前, 2D カメラフォルダーか)
-fn moving_layers(clip: &Clip) -> Result<Vec<(String, String, bool)>, String> {
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Kind {
+    /// 2D カメラフォルダー
+    Camera,
+    Other,
+}
+
+/// 動くかもしれないレイヤー: (レイヤー UUID, 名前, 種類, 絵の置き方)
+type Moving = (String, String, Kind, Option<Placement>);
+
+/// 画像のレイヤーの `ResizableImageInfo` が言う、絵の置き方。元の画像の大きさと、
+/// 四隅（左上・右上・左下・右下）が来る用紙の点が入っている
+fn drawn_at(info: &[u8]) -> Option<Placement> {
+    let word = |at: usize| Some(u32::from_be_bytes(info.get(at..at + 4)?.try_into().ok()?));
+    let corners = word(0)? as usize;
+    let number = |i: usize| {
+        let at = corners.checked_add(i * 8)?;
+        let bytes = info.get(at..at.checked_add(8)?)?.try_into().ok()?;
+        Some(f64::from_be_bytes(bytes)).filter(|v| v.is_finite())
+    };
+    let corner = |i: usize| Some((number(i * 2)?, number(i * 2 + 1)?));
+    let (width, height) = (f64::from(word(32)?), f64::from(word(36)?));
+    let (a, b, c, d) = (corner(0)?, corner(1)?, corner(2)?, corner(3)?);
+    let across = (b.0 - a.0, b.1 - a.1);
+    let down = (c.0 - a.0, c.1 - a.1);
+    // 裏返しは縦の拡大率が負
+    let side = (across.0 * down.1 - across.1 * down.0).signum();
+    let scale = (
+        across.0.hypot(across.1) / width * 100.0,
+        down.0.hypot(down.1) / height * 100.0 * side,
+    );
+    let usable = |v: f64| v.is_finite() && v != 0.0;
+    (usable(scale.0) && usable(scale.1)).then(|| Placement {
+        position: ((a.0 + b.0 + c.0 + d.0) / 4.0, (a.1 + b.1 + c.1 + d.1) / 4.0),
+        center: (width / 2.0, height / 2.0),
+        scale,
+        rotation: across.1.atan2(across.0).to_degrees(),
+    })
+}
+
+/// レイヤーを下の絵にどう重ねるか
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Laying {
+    /// 不透明度（0〜1）
+    pub opacity: f64,
+    /// 合成モードの番号（0 = 通常、2 = 乗算、30 = 通過）
+    pub composite: i64,
+    /// 下のレイヤーでクリッピング
+    pub clip: bool,
+}
+
+/// 全レイヤーの重ね方。レイヤー UUID（小文字 16 進 32 桁）で引く
+pub fn layings(file: &[u8]) -> Result<HashMap<String, Laying>, String> {
+    let mut out = HashMap::new();
+    for r in open(file)?.db.rows("Layer")? {
+        let uuid = r.get("LayerUuid");
+        let Some(id) = uuid
+            .as_bytes()
+            .map(|b| uuid_key(b, uuid.as_str().is_some()))
+        else {
+            continue;
+        };
+        let opacity = r.get("LayerOpacity").as_f64().unwrap_or(256.0) / 256.0;
+        out.insert(
+            id,
+            Laying {
+                opacity: opacity.clamp(0.0, 1.0),
+                composite: r.int("LayerComposite"),
+                clip: r.int("LayerClip") != 0,
+            },
+        );
+    }
+    Ok(out)
+}
+
+fn moving_layers(clip: &Clip) -> Result<Vec<Moving>, String> {
     let mut out = Vec::new();
     for r in clip.db.rows("Layer")? {
         let uuid = r.get("LayerUuid");
@@ -281,9 +376,17 @@ fn moving_layers(clip: &Clip) -> Result<Vec<(String, String, bool)>, String> {
         else {
             continue;
         };
-        let camera = r.int("LayerType") & 512 != 0 && r.int("LayerFolder") & 1 != 0;
+        let kind = match r.int("LayerFolder") & 1 != 0 {
+            true if r.int("LayerType") & 512 != 0 => Kind::Camera,
+            _ => Kind::Other,
+        };
+        // キーが残っていても、「キーフレームを有効化」を切ったレイヤーは動かない
+        if kind != Kind::Camera && r.int("TimeLineLayerKeyFrameEnabled") == 0 {
+            continue;
+        }
         let name = r.get("LayerName").as_str().unwrap_or("").to_string();
-        out.push((key, name, camera));
+        let drawn = r.get("ResizableImageInfo").as_bytes().and_then(drawn_at);
+        out.push((key, name, kind, drawn));
     }
     Ok(out)
 }
@@ -386,13 +489,16 @@ fn curves_from_mixer(doc: &cmt::Node, fps: f64, tl_start: f64) -> Option<Curves>
     let center = [take("ImageCenter", "X")?, take("ImageCenter", "Y")?];
     let position = [take("ImagePosition", "X")?, take("ImagePosition", "Y")?];
     let scale = take("ImageScale", "")
+        .or_else(|| take("ImageAspectScale", "X"))
         .unwrap_or_else(|| Curve::constant(params.get("ImageScale").copied().unwrap_or(100.0)));
+    let scale_y = take("ImageAspectScale", "Y");
     let rotation = take("ImageRotation", "")
         .unwrap_or_else(|| Curve::constant(params.get("ImageRotation").copied().unwrap_or(0.0)));
     Some(Curves {
         center,
         position,
         scale,
+        scale_y,
         rotation,
     })
 }
@@ -569,7 +675,7 @@ mod tests {
         let still = Placement {
             position: (50.0, 40.0),
             center: (50.0, 40.0),
-            scale: 100.0,
+            scale: (100.0, 100.0),
             rotation: 0.0,
         };
         assert_eq!(still.layer_point(7.0, 9.0), (7.0, 9.0));
@@ -579,10 +685,11 @@ mod tests {
         };
         assert_eq!(moved.layer_point(17.0, 14.0), (7.0, 9.0));
         let larger = Placement {
-            scale: 200.0,
+            scale: (200.0, 100.0),
             ..still
         };
-        assert_eq!(larger.layer_point(70.0, 40.0), (60.0, 40.0));
+        assert_eq!(larger.layer_point(70.0, 50.0), (60.0, 50.0));
+        assert_eq!(larger.paper_point(60.0, 50.0), (70.0, 50.0));
         // 右の点は、時計回りに 90 度で下に来る
         let turned = Placement {
             rotation: 90.0,
@@ -594,6 +701,7 @@ mod tests {
         let layer = Move {
             layer: String::new(),
             name: String::new(),
+            drawn: None,
             curves: curves_from_mixer(&sample(), 24.0, 0.0).unwrap(),
         };
         let at = layer.at(12.0);
@@ -601,7 +709,10 @@ mod tests {
             (at.position, at.center),
             ((260.0, 174.0), (160.0, 120.0))
         );
-        assert_eq!((at.scale, at.rotation), (120.0, 15.0));
+        assert_eq!((at.scale, at.rotation), ((120.0, 120.0), 15.0));
+        let (x, y) = at.paper_point(3.0, 4.0);
+        let (x, y) = at.layer_point(x, y);
+        assert!((x - 3.0).abs() < 1e-9 && (y - 4.0).abs() < 1e-9);
     }
 
     #[test]
@@ -663,5 +774,28 @@ mod tests {
             per_frame(&frames, 5),
             [one("1"), one("1"), None, one("2"), one("2")]
         );
+    }
+
+    /// CLIP の画像のレイヤーにあった値
+    #[test]
+    fn a_picture_says_where_it_was_drawn() {
+        let mut info = vec![0; 120];
+        info[..4].copy_from_slice(&120u32.to_be_bytes());
+        info[32..36].copy_from_slice(&4324u32.to_be_bytes());
+        info[36..40].copy_from_slice(&2295u32.to_be_bytes());
+        let corners: [f64; 8] = [-1002.0, -407.5, 3322.0, -407.5, -1002.0, 1887.5, 3322.0, 1887.5];
+        info.extend(corners.iter().flat_map(|v| v.to_be_bytes()));
+        let at = drawn_at(&info).unwrap();
+        assert_eq!((at.position, at.center), ((1160.0, 740.0), (2162.0, 1147.5)));
+        assert_eq!((at.scale, at.rotation), ((100.0, 100.0), 0.0));
+        assert_eq!(drawn_at(&info[..180]), None);
+        // 90 度回して半分にした画像
+        let corners: [f64; 8] = [2295.0, 0.0, 2295.0, 2162.0, 1147.5, 0.0, 1147.5, 2162.0];
+        info.truncate(120);
+        info.extend(corners.iter().flat_map(|v| v.to_be_bytes()));
+        let at = drawn_at(&info).unwrap();
+        assert_eq!((at.scale, at.rotation), ((50.0, 50.0), 90.0));
+        let (x, y) = at.paper_point(4324.0, 0.0);
+        assert!((x - 2295.0).abs() < 1e-9 && (y - 2162.0).abs() < 1e-9);
     }
 }
